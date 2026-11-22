@@ -2411,6 +2411,7 @@ config SPRD_PMIC_WATCHDOG
 config SPRD_WATCHDOG_SYS
 	bool "Spreadtrum Watchdog Timer"
 	depends on ARCH_SPRD
+	select WATCHDOG_CORE
 	help
 	  This is the driver for the hardware watchdog on Spreadtrum chip.
 	  If you wish to have watchdog support enabled, say Y, otherwise say N.

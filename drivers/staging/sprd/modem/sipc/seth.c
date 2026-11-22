@@ -798,7 +798,7 @@ static int seth_probe(struct platform_device *pdev)
 	netdev->irq = 0;
 	netdev->dma = 0;
 
-	eth_random_addr((u8 *)netdev->dev_addr);
+	eth_hw_addr_random(netdev);
 
 	netif_napi_add(netdev,
 			&seth->napi,

@@ -303,25 +303,17 @@ static __used irqreturn_t sprdchg_vchg_ovi_irq(int irq, void *dev_id)
 	struct sprd2721_device *sprd_2721 = dev_id;
 	struct sprd2721_platform_data *pdata = sprd_2721->pdata;
 
-	value = gpio_get_value(pdata->gpio_vchg_ovi);
-	if (value) {
-		irq_set_irq_type(pdata->irq_vchg_ovi,
-				 IRQ_TYPE_LEVEL_LOW);
-	} else {
-		irq_set_irq_type(pdata->irq_vchg_ovi,
-				 IRQ_TYPE_LEVEL_HIGH);
-	}
+	value = gpio_get_value_cansleep(pdata->gpio_vchg_ovi);
+	if (value >= 0)
+		irq_set_irq_type(irq, value ? IRQ_TYPE_LEVEL_LOW : IRQ_TYPE_LEVEL_HIGH);
 	power_supply_changed(sprd_2721->charger);
 	return IRQ_HANDLED;
 }
 
 static irqreturn_t sprdchg_chg_cv_irq(int irq, void *dev_id)
 {
-	int value;
 	struct sprd2721_device *sprd_2721 = dev_id;
-	struct sprd2721_platform_data *pdata = sprd_2721->pdata;
 
-	value = gpio_get_value(pdata->gpio_chg_cv_state);
 	power_supply_changed(sprd_2721->charger);
 	return IRQ_HANDLED;
 }
@@ -339,17 +331,19 @@ sprdchg_2721_parse_dt(struct device *dev)
 	if (!pdata)
 		return ERR_PTR(-ENOMEM);
 
-	gpio = of_get_named_gpio(np, "chg-cv-gpios", 0);
-	if (gpio < 0)
-		SPRDCHG_DEBUG("chg-cv-gpios parse err\n");
-	else
-		pdata->gpio_chg_cv_state = (uint32_t)gpio;
+	if (of_property_present(np, "chg-cv-gpios")) {
+		gpio = of_get_named_gpio(np, "chg-cv-gpios", 0);
+		if (gpio < 0)
+			return ERR_PTR(gpio);
+		pdata->gpio_chg_cv_state = gpio;
+	}
 
-	gpio = of_get_named_gpio(np, "chg-ovi-gpios", 0);
-	if (gpio < 0)
-		SPRDCHG_DEBUG("chg-ovi-gpios parse err\n");
-	else
-		pdata->gpio_vchg_ovi = (uint32_t)gpio;
+	if (of_property_present(np, "chg-ovi-gpios")) {
+		gpio = of_get_named_gpio(np, "chg-ovi-gpios", 0);
+		if (gpio < 0)
+			return ERR_PTR(gpio);
+		pdata->gpio_vchg_ovi = gpio;
+	}
 
 	return pdata;
 }
@@ -396,7 +390,8 @@ static int sprdchg_2721_probe(struct platform_device *pdev)
 {
 	struct sprd2721_device *sprd_2721 = NULL;
 	struct sprd2721_platform_data *pdata = pdev->dev.platform_data;
-	int ret = 0;
+	bool use_dt = !pdata;
+	int ret;
 
 	reg_map = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!reg_map) {
@@ -408,10 +403,11 @@ static int sprdchg_2721_probe(struct platform_device *pdev)
 	if (!sprd_2721)
 		return -ENOMEM;
 
-	if (!pdata)
+	if (use_dt)
 		pdata = sprdchg_2721_parse_dt(&pdev->dev);
-	if (IS_ERR_OR_NULL(pdata))
-		return PTR_ERR(pdata);
+	if (IS_ERR(pdata))
+		return dev_err_probe(&pdev->dev, PTR_ERR(pdata),
+				     "failed to find charger GPIOs\n");
 
 	sprd_2721->dev = &pdev->dev;
 	sprd_2721->pdata = pdata;
@@ -426,16 +422,20 @@ static int sprdchg_2721_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	if (pdata->gpio_chg_cv_state) {
-		ret = devm_gpio_request(&pdev->dev,
-			pdata->gpio_chg_cv_state, "chg_cv_state");
+	if (use_dt ? of_property_present(pdev->dev.of_node, "chg-cv-gpios") :
+		     pdata->gpio_chg_cv_state != 0) {
+		ret = devm_gpio_request_one(&pdev->dev, pdata->gpio_chg_cv_state,
+					   GPIOF_IN, "chg_cv_state");
 		if (ret) {
 			dev_err(&pdev->dev,
 				"failed to request gpio: %d\n", ret);
 			return ret;
 		}
-		gpio_direction_input(pdata->gpio_chg_cv_state);
-		pdata->irq_chg_cv_state = gpio_to_irq(pdata->gpio_chg_cv_state);
+		ret = gpio_to_irq(pdata->gpio_chg_cv_state);
+		if (ret < 0)
+			return dev_err_probe(&pdev->dev, ret,
+					     "failed to map charger CV IRQ\n");
+		pdata->irq_chg_cv_state = ret;
 
 		irq_set_status_flags(pdata->irq_chg_cv_state, IRQ_NOAUTOEN);
 		ret = devm_request_threaded_irq(&pdev->dev,
@@ -450,16 +450,20 @@ static int sprdchg_2721_probe(struct platform_device *pdev)
 		}
 	}
 
-	if (pdata->gpio_vchg_ovi) {
-		ret = devm_gpio_request(&pdev->dev,
-			pdata->gpio_vchg_ovi, "vchg_ovi");
+	if (use_dt ? of_property_present(pdev->dev.of_node, "chg-ovi-gpios") :
+		     pdata->gpio_vchg_ovi != 0) {
+		ret = devm_gpio_request_one(&pdev->dev, pdata->gpio_vchg_ovi,
+					   GPIOF_IN, "vchg_ovi");
 		if (ret) {
 			dev_err(&pdev->dev,
 				"failed to request gpio: %d\n", ret);
 			return ret;
 		}
-		gpio_direction_input(pdata->gpio_vchg_ovi);
-		pdata->irq_vchg_ovi = gpio_to_irq(pdata->gpio_vchg_ovi);
+		ret = gpio_to_irq(pdata->gpio_vchg_ovi);
+		if (ret < 0)
+			return dev_err_probe(&pdev->dev, ret,
+					     "failed to map charger OVI IRQ\n");
+		pdata->irq_vchg_ovi = ret;
 
 		irq_set_status_flags(pdata->irq_vchg_ovi, IRQ_NOAUTOEN);
 		ret = devm_request_threaded_irq(&pdev->dev,

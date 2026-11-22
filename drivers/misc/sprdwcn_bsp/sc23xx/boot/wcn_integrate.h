@@ -165,9 +165,7 @@ int wcn_get_btwf_power_status(void);
 void wcn_regmap_read(struct regmap *cur_regmap,
 			    u32 reg,
 			    unsigned int *val);
-void wcn_regmap_raw_write_bit(struct regmap *cur_regmap,
-				     u32 reg,
-				     unsigned int val);
+void wcn_regmap_write(struct regmap *cur_regmap, u32 reg, unsigned int val);
 struct regmap *wcn_get_btwf_regmap(u32 regmap_type);
 struct regmap *wcn_get_gnss_regmap(u32 regmap_type);
 phys_addr_t wcn_get_gnss_base_addr(void);

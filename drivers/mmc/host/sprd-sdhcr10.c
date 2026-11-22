@@ -743,6 +743,9 @@ static int irq_err_handle(struct sprd_sdhc_host *host, u32 intmask)
 
 	if ((host->cmd->opcode != MMC_SEND_TUNING_BLOCK) &&
 		(host->cmd->opcode != MMC_SEND_TUNING_BLOCK_HS200)) {
+		if ((intmask & SPRD_SDHC_BIT_INT_ERR_CMD_TIMEOUT) &&
+		    host->ios.timing == MMC_TIMING_MMC_HS200)
+			mmc_retune_needed(host->mmc);
 		pr_info("sprd_sdhc %s CMD%d int 0x%x\n",
 			host->device_name, host->cmd->opcode, intmask);
 		dump_sdio_reg(host);
@@ -830,7 +833,7 @@ static int irq_normal_handle(struct sprd_sdhc_host *host, u32 intmask,
 		sprd_sdhc_disable_all_int(host);
 		if (mrq->sbc == cmd)
 			sprd_send_cmd(host, mrq->cmd);
-		else if ((mrq->cmd == host->cmd) && (mrq->stop))
+		else if (mrq->cmd == cmd && mrq->stop && !mrq->sbc)
 			sprd_send_cmd(host, mrq->stop);
 		else {
 			/* finish with success and stop the request */
@@ -851,11 +854,13 @@ static irqreturn_t sprd_sdhc_irq(int irq, void *param)
 {
 	u32 intmask;
 	struct sprd_sdhc_host *host = (struct sprd_sdhc_host *)param;
-	struct mmc_request *mrq = host->mrq;
-	struct mmc_command *cmd = host->cmd;
+	struct mmc_request *mrq;
+	struct mmc_command *cmd;
 	u32 ret_intmask = 0;
 
 	spin_lock(&host->lock);
+	mrq = host->mrq;
+	cmd = host->cmd;
 	/*
 	 * maybe sprd_sdhc_timeout() run in one core and _irq() run in
 	 * another core, this will panic if access cmd->data
@@ -946,15 +951,14 @@ static void sprd_sdhc_timeout(struct timer_list *t)
 		pr_info("%s(%s) Timeout waiting for hardware interrupt!\n",
 			__func__, host->device_name);
 		dump_sdio_reg(host);
-		if (host->cmd->data)
+		if (host->cmd && host->cmd->data) {
 			host->cmd->data->error = -ETIMEDOUT;
-		else if (host->cmd)
-			host->cmd->error = -ETIMEDOUT;
-		else
-			host->mrq->cmd->error = -ETIMEDOUT;
-
-		if (host->cmd->data)
 			sprd_sdhc_dma_unmap(host);
+		} else if (host->cmd) {
+			host->cmd->error = -ETIMEDOUT;
+		} else {
+			host->mrq->cmd->error = -ETIMEDOUT;
+		}
 
 		sprd_sdhc_disable_all_int(host);
 		sprd_sdhc_reset(host,
@@ -1003,16 +1007,13 @@ static void sprd_sdhc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	}
 
 	/* 3 send cmd list */
-	if ((mrq->sbc) && (host->flags & SPRD_AUTO_CMD23)) {
+	if (mrq->sbc && (host->flags & SPRD_AUTO_CMD23))
 		host->auto_cmd_mode = SPRD_SDHC_BIT_ACMD23;
-		mrq->stop = NULL;
-		sprd_send_cmd(host, mrq->cmd);
-	} else if (mrq->sbc) {
-		mrq->stop = NULL;
+
+	if (mrq->sbc && host->auto_cmd_mode != SPRD_SDHC_BIT_ACMD23)
 		sprd_send_cmd(host, mrq->sbc);
-	} else {
+	else
 		sprd_send_cmd(host, mrq->cmd);
-	}
 
 	mmiowb();
 	spin_unlock_irqrestore(&host->lock, flags);
@@ -1729,7 +1730,8 @@ static int sprd_get_dt_resource(struct platform_device *pdev,
 
 	if (of_property_read_bool(np, "sprd,sdio-adma")) {
 		host->flags |= SPRD_USE_ADMA;
-		host->flags |= SPRD_AUTO_CMD23;
+		if (!of_property_read_bool(np, "sprd,disable-auto-cmd23"))
+			host->flags |= SPRD_AUTO_CMD23;
 #ifdef CONFIG_64BIT
 		host->flags |= SPRD_USE_64_BIT_DMA;
 #endif

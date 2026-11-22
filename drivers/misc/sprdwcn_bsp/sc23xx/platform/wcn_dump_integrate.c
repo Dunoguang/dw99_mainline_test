@@ -36,7 +36,7 @@ static int mdbg_snap_shoot_iram_data(void *buf, u32 addr, u32 len)
 		regmap = wcn_get_btwf_regmap(REGMAP_WCN_REG);
 	else
 		regmap = wcn_get_btwf_regmap(REGMAP_ANLG_WRAP_WCN);
-	wcn_regmap_raw_write_bit(regmap, 0XFF4, addr);
+	wcn_regmap_write(regmap, 0XFF4, addr);
 	for (i = 0; i < len / 4; i++) {
 		ptr = buf + i * 4;
 		wcn_regmap_read(regmap, 0XFFC, (u32 *)ptr);
@@ -222,7 +222,7 @@ static int mdbg_dump_cp_register_data(u32 addr, u32 len)
 	else
 		regmap = wcn_get_btwf_regmap(REGMAP_ANLG_WRAP_WCN);
 
-	wcn_regmap_raw_write_bit(regmap, 0XFF4, addr);
+	wcn_regmap_write(regmap, 0XFF4, addr);
 	for (i = 0; i < len / 4; i++) {
 		ptr = buf + i * 4;
 		wcn_regmap_read(regmap, 0XFFC, (u32 *)ptr);

@@ -79,6 +79,12 @@ patternProperties:
 
         default: 5
 
+      gpio-key,level-trigger:
+        description:
+          Detect transitions by switching the interrupt polarity on GPIOs
+          whose interrupt controller supports level triggers only.
+        type: boolean
+
       wakeup-source:
         description: Button can wake-up the system.
 

@@ -199,7 +199,7 @@ static void wcn_config_ctrlreg(struct wcn_device *wcn_dev, u32 start, u32 end)
 
 		WCN_INFO("rmap[%d]=%p,ctrl_reg[i]=\n",
 			type, wcn_dev->rmap[type]);
-		wcn_regmap_raw_write_bit(wcn_dev->rmap[type],
+		wcn_regmap_write(wcn_dev->rmap[type],
 					 wcn_dev->ctrl_reg[i],
 					 utemp_val);
 		if (wcn_dev->ctrl_us_delay[i] >= 10)

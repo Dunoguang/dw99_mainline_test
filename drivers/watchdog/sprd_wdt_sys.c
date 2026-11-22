@@ -26,6 +26,7 @@
 #include <linux/fs.h>
 #include <linux/device.h>
 #include <linux/miscdevice.h>
+#include <linux/mutex.h>
 #include <linux/of_platform.h>
 #include <linux/watchdog.h>
 #include <linux/init.h>
@@ -101,15 +102,20 @@ struct sprd_wdt {
 	void __iomem *reg;
 	unsigned int pmic_reg;
 	unsigned int irq;
-	int wdt_enabled;
+	bool wdt_enabled;
+	bool userspace;
+	struct watchdog_device wdd;
 	struct task_struct *feed_task;
 	struct regmap *wdt_gpr;
 	struct regmap *pmic_wdt_gpr;
 	struct dentry *debugfs;
-	struct sprd_wdt_data *wdt_ops;
+	const struct sprd_wdt_data *wdt_ops;
 	struct clk *enable;
 	struct clk *rtc_enable;
-} sprd_wdt;
+};
+
+static struct sprd_wdt sprd_wdt;
+static DEFINE_MUTEX(sprd_wdt_lock);
 
 int wdt_flag = 0;
 
@@ -117,7 +123,6 @@ int irq_timeout = 9;
 int reset_timeout = 12;
 static int pmic_timeout = 15;
 static int feed_period = 3;
-static int wdt_dt_support = 1;
 static unsigned long enabled = 1;
 module_param(irq_timeout, int, S_IWUSR | S_IRUGO);
 MODULE_PARM_DESC(irq_timeout,
@@ -166,12 +171,38 @@ static void ap_wdt_load_value(unsigned int rst_value, unsigned int irq_value)
 		cnt++;
 }
 
+#define SPRD_WDT_MIN_TIMEOUT	3
+#define SPRD_WDT_MAX_TIMEOUT	(U32_MAX / WDT_CLK - 1)
+
+static unsigned int sprd_wdt_timeout(void)
+{
+	if (sprd_wdt.userspace)
+		return sprd_wdt.wdd.timeout;
+
+	return clamp_t(int, READ_ONCE(reset_timeout), SPRD_WDT_MIN_TIMEOUT,
+		       SPRD_WDT_MAX_TIMEOUT);
+}
+
+static unsigned int sprd_wdt_irq_margin(unsigned int timeout)
+{
+	s64 margin = (s64)READ_ONCE(reset_timeout) - READ_ONCE(irq_timeout);
+
+	return clamp_t(s64, margin, 1, timeout - 1);
+}
+
+static unsigned int sprd_wdt_pmic_timeout(void)
+{
+	return clamp_t(int, READ_ONCE(pmic_timeout), sprd_wdt_timeout() + 1,
+		       SPRD_WDT_MAX_TIMEOUT + 1);
+}
+
 static void ap_wdt_start(void)
 {
-	u32 val = 0;
+	unsigned int timeout = sprd_wdt_timeout();
+	u32 val;
 
-	ap_wdt_load_value(reset_timeout * WDT_CLK,
-			  (reset_timeout - irq_timeout) * WDT_CLK);
+	ap_wdt_load_value(timeout * WDT_CLK,
+			  sprd_wdt_irq_margin(timeout) * WDT_CLK);
 
 	val = readl_relaxed(sprd_wdt.reg + WDT_CTRL);
 	val |= WDT_CNT_EN_BIT | WDT_INT_EN_BIT | WDT_RST_EN_BIT;
@@ -189,17 +220,17 @@ static void ap_wdt_stop(void)
 
 static void ap_wdt_kick(void)
 {
-	ap_wdt_load_value(reset_timeout * WDT_CLK,
-			  (reset_timeout - irq_timeout) * WDT_CLK);
+	unsigned int timeout = sprd_wdt_timeout();
+
+	ap_wdt_load_value(timeout * WDT_CLK,
+			  sprd_wdt_irq_margin(timeout) * WDT_CLK);
 }
 
 static void ap_wdt_enable(void)
 {
 	int val;
-	if (wdt_dt_support) {
-		clk_prepare_enable(sprd_wdt.enable);
-		clk_prepare_enable(sprd_wdt.rtc_enable);
-	} else {
+
+	if (!sprd_wdt.enable || !sprd_wdt.rtc_enable) {
 		regmap_update_bits(sprd_wdt.wdt_gpr, REG_AON_APB_APB_EB1,
 					BIT_AON_APB_APCPU_WDG_EB,
 					BIT_AON_APB_APCPU_WDG_EB);
@@ -246,14 +277,14 @@ static void pmic_wdt_start(void)
 {
 	int val = WDT_CNT_EN_BIT | WDT_RST_EN_BIT;
 
-	pmic_load_timer_value(pmic_timeout * WDT_CLK);
+	pmic_load_timer_value(sprd_wdt_pmic_timeout() * WDT_CLK);
 	regmap_update_bits(sprd_wdt.pmic_wdt_gpr, sprd_wdt.pmic_reg + WDT_CTRL,
 			   val, val);
 }
 
 static void pmic_wdt_kick(void)
 {
-	pmic_load_timer_value(pmic_timeout * WDT_CLK);
+	pmic_load_timer_value(sprd_wdt_pmic_timeout() * WDT_CLK);
 }
 
 static void sprd_wdt_start_v1(void)
@@ -334,75 +365,114 @@ static void sprd_wdt_stop(void)
 	sprd_wdt.wdt_ops->wdt_stop();
 }
 
+static int sprd_wdt_watchdog_start(struct watchdog_device *wdd)
+{
+	guard(mutex)(&sprd_wdt_lock);
+	sprd_wdt.userspace = true;
+	sprd_wdt.wdt_enabled = true;
+	sprd_wdt_start();
+	return 0;
+}
+
+static int sprd_wdt_watchdog_stop(struct watchdog_device *wdd)
+{
+	guard(mutex)(&sprd_wdt_lock);
+	sprd_wdt.wdt_enabled = false;
+	sprd_wdt_stop();
+	return 0;
+}
+
+static int sprd_wdt_watchdog_ping(struct watchdog_device *wdd)
+{
+	guard(mutex)(&sprd_wdt_lock);
+	if (sprd_wdt.wdt_enabled)
+		sprd_wdt_kick();
+	return 0;
+}
+
+static int sprd_wdt_watchdog_set_timeout(struct watchdog_device *wdd,
+					 unsigned int timeout)
+{
+	guard(mutex)(&sprd_wdt_lock);
+	wdd->timeout = timeout;
+	if (sprd_wdt.wdt_enabled)
+		sprd_wdt_kick();
+	return 0;
+}
+
+static const struct watchdog_info sprd_wdt_info = {
+	.identity = "Spreadtrum system watchdog",
+	.options = WDIOF_KEEPALIVEPING | WDIOF_SETTIMEOUT | WDIOF_MAGICCLOSE,
+};
+
+static const struct watchdog_ops sprd_wdt_watchdog_ops = {
+	.owner = THIS_MODULE,
+	.start = sprd_wdt_watchdog_start,
+	.stop = sprd_wdt_watchdog_stop,
+	.ping = sprd_wdt_watchdog_ping,
+	.set_timeout = sprd_wdt_watchdog_set_timeout,
+};
+
 static int sprd_wdt_feeder(void *data)
 {
-	do {
-		if (kthread_should_stop())
-			break;
-
-		if (sprd_wdt.wdt_enabled)
-			sprd_wdt_kick();
+	while (!kthread_should_stop()) {
+		scoped_guard(mutex, &sprd_wdt_lock) {
+			if (sprd_wdt.wdt_enabled && !sprd_wdt.userspace)
+				sprd_wdt_kick();
+		}
 
 		set_current_state(TASK_INTERRUPTIBLE);
-		schedule_timeout(feed_period * HZ);
-	} while (1);
-
+		if (!kthread_should_stop())
+			schedule_timeout(clamp_t(int, READ_ONCE(feed_period),
+						 1, SPRD_WDT_MAX_TIMEOUT) * HZ);
+		__set_current_state(TASK_RUNNING);
+	}
 	return 0;
 }
 
 static void sprd_wdt_feeder_init(void)
 {
-	int cpu = 0;
-
-	do {
-		sprd_wdt.feed_task = kthread_create_on_node(sprd_wdt_feeder,
-							    NULL,
-							    cpu_to_node(cpu),
-							    "watchdog_feeder/%d",
-							    cpu);
-
-		kthread_bind(sprd_wdt.feed_task, cpu);
-	} while (0);
-
+	sprd_wdt.feed_task = kthread_create_on_node(sprd_wdt_feeder, NULL,
+						    cpu_to_node(0),
+						    "watchdog_feeder/0");
 	if (IS_ERR(sprd_wdt.feed_task)) {
-		pr_err("Can't crate watchdog_feeder thread!\n");
-	} else {
-		sprd_wdt.wdt_enabled = 1;
-		sprd_wdt_start();
-		wake_up_process(sprd_wdt.feed_task);
+		pr_warn("failed to create boot watchdog feeder: %ld\n",
+			PTR_ERR(sprd_wdt.feed_task));
+		sprd_wdt.feed_task = NULL;
+		return;
 	}
 
-	pr_info("sprd watchdog:irq %d,rst %d,chip %d,feed %d\n", irq_timeout,
-		reset_timeout, pmic_timeout, feed_period);
+	kthread_bind(sprd_wdt.feed_task, 0);
+	if (enabled) {
+		sprd_wdt.wdt_enabled = true;
+		sprd_wdt_start();
+	}
+	wake_up_process(sprd_wdt.feed_task);
 }
 
 static int param_set_enabled(const char *val, const struct kernel_param *kp)
 {
 	int ret;
 
-	if (!wdt_flag)
-		return 0;
-
+	guard(mutex)(&sprd_wdt_lock);
 	ret = param_set_ulong(val, kp);
-	if (ret < 0)
+	if (ret || !wdt_flag)
 		return ret;
 
-	if (enabled) {
-		sprd_wdt.wdt_enabled = 1;
+	sprd_wdt.wdt_enabled = !!enabled;
+	if (enabled)
 		sprd_wdt_start();
-	} else {
-		sprd_wdt.wdt_enabled = 0;
+	else
 		sprd_wdt_stop();
-	}
-	wake_up_process(sprd_wdt.feed_task);
 
-	return ret;
+	if (sprd_wdt.feed_task)
+		wake_up_process(sprd_wdt.feed_task);
+	return 0;
 }
 
 module_param_call(enabled, param_set_enabled, param_get_ulong, &enabled, 0664);
 MODULE_PARM_DESC(enabled, "Enable kernel watchdog task to feed dog");
 
-static char cmd_buf[64];
 static int sprd_wdt_read(struct seq_file *s, void *v)
 {
 	seq_printf(s, "irq %d, rst %d, feed %d, chip %d enable %d\n",
@@ -418,50 +488,43 @@ static int sprd_wdt_open(struct inode *inode, struct file *file)
 }
 
 static ssize_t sprd_wdt_write(struct file *file, const char __user *buf,
-			      size_t count, loff_t * data)
+			      size_t count, loff_t *pos)
 {
-	int ret;
 	int irq_time, reset_time, feed_time, chip_time, en;
+	char cmd_buf[64];
 
-	if (count == 0)
-		return -1;
-
-	if (count > 255)
-		count = 255;
-
-	ret = copy_from_user(cmd_buf, buf, count);
-	if (ret < 0)
-		return -1;
-
+	if (!count || count >= sizeof(cmd_buf))
+		return -EINVAL;
+	if (copy_from_user(cmd_buf, buf, count))
+		return -EFAULT;
 	cmd_buf[count] = '\0';
-	ret =
-	    sscanf(cmd_buf, "%d %d %d %d %d", &irq_time, &reset_time,
-		   &feed_time, &chip_time, &en);
+	if (sscanf(cmd_buf, "%d %d %d %d %d", &irq_time, &reset_time,
+		   &feed_time, &chip_time, &en) != 5)
+		return -EINVAL;
 
-	if (reset_time > chip_time)
-		return -1;
+	if (reset_time < SPRD_WDT_MIN_TIMEOUT || reset_time > SPRD_WDT_MAX_TIMEOUT ||
+	    chip_time < reset_time || chip_time > SPRD_WDT_MAX_TIMEOUT + 1 ||
+	    feed_time <= 0 || irq_time < feed_time || irq_time >= reset_time ||
+	    (en != 0 && en != 1))
+		return -EINVAL;
 
-	if (irq_time > reset_time)
-		return -1;
-
-	if ((irq_time < feed_time) || reset_time < feed_time)
-		return -1;
+	guard(mutex)(&sprd_wdt_lock);
+	if (!wdt_flag)
+		return -ENODEV;
+	if (sprd_wdt.userspace)
+		return -EBUSY;
 
 	reset_timeout = reset_time;
 	irq_timeout = irq_time;
 	feed_period = feed_time;
 	pmic_timeout = chip_time;
-
-	if (1 == en) {
-		sprd_wdt.wdt_enabled = 1;
+	sprd_wdt.wdt_enabled = en;
+	if (en)
 		sprd_wdt_start();
-	}
-
-	if (0 == en) {
-		sprd_wdt.wdt_enabled = 0;
+	else
 		sprd_wdt_stop();
-	}
-
+	if (sprd_wdt.feed_task)
+		wake_up_process(sprd_wdt.feed_task);
 	return count;
 }
 
@@ -476,13 +539,15 @@ static const struct file_operations sprd_proc_fops = {
 
 void sysdump_enable_watchdog(int on)
 {
-	if (on) {
-		sprd_wdt.wdt_enabled = 1;
+	guard(mutex)(&sprd_wdt_lock);
+	if (!wdt_flag)
+		return;
+
+	sprd_wdt.wdt_enabled = !!on;
+	if (on)
 		sprd_wdt_start();
-	} else {
-		sprd_wdt.wdt_enabled = 0;
+	else
 		sprd_wdt_stop();
-	}
 }
 
 #define sprd_wdt_shutdown NULL
@@ -527,7 +592,6 @@ static int sprd_wdt_probe(struct platform_device *pdev)
 {
 	int ret = 0;
 	unsigned int wdt_rst_mode = 0;
-	struct resource *wdt_res;
 	struct device *dev = &pdev->dev;
 	struct device_node *np;
 	struct platform_device *pdev_regmap;
@@ -537,31 +601,21 @@ static int sprd_wdt_probe(struct platform_device *pdev)
 	if (!of_id)
 		return -ENODEV;
 
-	sprd_wdt.wdt_ops = (struct sprd_wdt_data *)of_id->data;
+	sprd_wdt.wdt_ops = of_id->data;
 
-	wdt_res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!wdt_res) {
-		dev_err(&pdev->dev, "sprd_wdt get base resource failed!\n");
-		return -ENODEV;
-	}
-
-	sprd_wdt.reg = devm_ioremap(dev, wdt_res->start,
-					    resource_size(wdt_res));
-	if (IS_ERR(sprd_wdt.reg)) {
-		dev_err(&pdev->dev, "sprd_wdt get base address failed!\n");
+	sprd_wdt.reg = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(sprd_wdt.reg))
 		return PTR_ERR(sprd_wdt.reg);
-	}
 
-	sprd_wdt.irq = platform_get_irq(pdev, 0);
-	if (sprd_wdt.irq < 0) {
-		dev_err(&pdev->dev, "no IRQ resource info\n");
-		return -EIO;
-	}
+	ret = platform_get_irq(pdev, 0);
+	if (ret < 0)
+		return ret;
+	sprd_wdt.irq = ret;
 
 	ret = devm_request_irq(dev, sprd_wdt.irq, sprd_wdt_isr,
 			       IRQF_NO_SUSPEND, "sprd_wdt", NULL);
 	if (ret)
-		dev_err(&pdev->dev, "sprd wdg isr register failed");
+		return dev_err_probe(dev, ret, "failed to request watchdog IRQ\n");
 
 	sprd_wdt.wdt_gpr =
 	    syscon_regmap_lookup_by_phandle(dev->of_node, "sprd,wdt-enable");
@@ -570,40 +624,55 @@ static int sprd_wdt_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
-	np = of_parse_phandle(pdev->dev.of_node, "sprd,wdt-phandle", 0);
+	np = of_parse_phandle(dev->of_node, "sprd,wdt-phandle", 0);
 	if (!np)
-		dev_err(&pdev->dev, "sprd,wdt-phandle get failed");
-
-	pdev_regmap = of_find_device_by_node(np);
-	if (!pdev_regmap) {
-		dev_err(&pdev->dev, "sprd wdt find device node failed!\n");
-		of_node_put(np);
-		return -ENODEV;
-	}
-
-	sprd_wdt.pmic_wdt_gpr = dev_get_regmap(pdev_regmap->dev.parent, NULL);
-	if (!sprd_wdt.pmic_wdt_gpr) {
-		dev_err(&pdev->dev, "sprd wdt get regmap failed!\n");
 		return -EINVAL;
-	}
 
 	ret = of_property_read_u32(np, "reg", &sprd_wdt.pmic_reg);
-	if (ret) {
-		dev_err(&pdev->dev, "sprd wdt read reg failed!\n");
-		of_node_put(np);
-		return -EINVAL;
-	}
+	pdev_regmap = ret ? NULL : of_find_device_by_node(np);
+	of_node_put(np);
+	if (ret)
+		return ret;
+	if (!pdev_regmap)
+		return -EPROBE_DEFER;
 
-	sprd_wdt.enable = of_clk_get_by_name(pdev->dev.of_node, "enable");
-	sprd_wdt.rtc_enable = of_clk_get_by_name(pdev->dev.of_node, "rtc_enable");
-	if (IS_ERR(sprd_wdt.rtc_enable) || IS_ERR(sprd_wdt.enable)) {
-		wdt_dt_support = 0;
-		dev_err(&pdev->dev, "can't get the wdg clock dts config!\n");
-	}
-	wdt_flag = 1;
+	sprd_wdt.pmic_wdt_gpr = dev_get_regmap(pdev_regmap->dev.parent, NULL);
+	put_device(&pdev_regmap->dev);
+	if (!sprd_wdt.pmic_wdt_gpr)
+		return -EPROBE_DEFER;
+
+	sprd_wdt.enable = devm_clk_get_optional_enabled(dev, "enable");
+	if (IS_ERR(sprd_wdt.enable))
+		return dev_err_probe(dev, PTR_ERR(sprd_wdt.enable),
+				     "failed to enable watchdog clock\n");
+	sprd_wdt.rtc_enable = devm_clk_get_optional_enabled(dev, "rtc_enable");
+	if (IS_ERR(sprd_wdt.rtc_enable))
+		return dev_err_probe(dev, PTR_ERR(sprd_wdt.rtc_enable),
+				     "failed to enable watchdog RTC clock\n");
+
+	sprd_wdt.userspace = false;
+	sprd_wdt.wdd.info = &sprd_wdt_info;
+	sprd_wdt.wdd.ops = &sprd_wdt_watchdog_ops;
+	sprd_wdt.wdd.parent = dev;
+	sprd_wdt.wdd.min_timeout = SPRD_WDT_MIN_TIMEOUT;
+	sprd_wdt.wdd.max_timeout = SPRD_WDT_MAX_TIMEOUT;
+	sprd_wdt.wdd.timeout = sprd_wdt_timeout();
+	watchdog_init_timeout(&sprd_wdt.wdd, 0, dev);
+	watchdog_set_nowayout(&sprd_wdt.wdd, WATCHDOG_NOWAYOUT);
+	watchdog_stop_on_reboot(&sprd_wdt.wdd);
+	watchdog_stop_on_unregister(&sprd_wdt.wdd);
 
 	sprd_wdt_enable();
 	sprd_wdt_feeder_init();
+	ret = watchdog_register_device(&sprd_wdt.wdd);
+	if (ret) {
+		if (sprd_wdt.feed_task)
+			kthread_stop(sprd_wdt.feed_task);
+		sprd_wdt.wdt_enabled = false;
+		sprd_wdt_stop();
+		return dev_err_probe(dev, ret, "failed to register watchdog\n");
+	}
+	wdt_flag = 1;
 
 	/* 0xf0 coressponding to wachdog reboot mode of bootloader */
 	regmap_read(sprd_wdt.pmic_wdt_gpr, ANA_REG_GLB_POR_RST_MONITOR,
@@ -633,9 +702,17 @@ static int sprd_wdt_probe(struct platform_device *pdev)
 
 static void sprd_wdt_remove(struct platform_device *pdev)
 {
+	debugfs_remove_recursive(sprd_wdt.debugfs);
 	unregister_syscore(&sprd_wdt_syscore);
-	kthread_stop(sprd_wdt.feed_task);
+	watchdog_unregister_device(&sprd_wdt.wdd);
 
+	if (sprd_wdt.feed_task)
+		kthread_stop(sprd_wdt.feed_task);
+	guard(mutex)(&sprd_wdt_lock);
+	wdt_flag = 0;
+	sprd_wdt.feed_task = NULL;
+	sprd_wdt.wdt_enabled = false;
+	sprd_wdt_stop();
 }
 
 static struct platform_driver sprd_wdt_driver = {
@@ -657,9 +734,7 @@ static int __init sprd_wdt_init(void)
 	}
 #endif
 
-	platform_driver_register(&sprd_wdt_driver);
-
-	return 0;
+	return platform_driver_register(&sprd_wdt_driver);
 }
 
 static void __exit sprd_wdt_exit(void)

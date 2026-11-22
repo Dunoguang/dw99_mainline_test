@@ -158,11 +158,11 @@ static void gnss_hold_cpu(void)
 		regmap = wcn_get_gnss_regmap(REGMAP_ANLG_WRAP_WCN);
 	wcn_regmap_read(regmap, 0X20, &value);
 	value |= 1 << 2;
-	wcn_regmap_raw_write_bit(regmap, 0X20, value);
+	wcn_regmap_write(regmap, 0X20, value);
 
 	wcn_regmap_read(regmap, 0X24, &value);
 	value |= 1 << 3;
-	wcn_regmap_raw_write_bit(regmap, 0X24, value);
+	wcn_regmap_write(regmap, 0X24, value);
 
 	value = GNSS_CACHE_FLAG_VALUE;
 	base_addr = wcn_get_gnss_base_addr();
@@ -170,8 +170,8 @@ static void gnss_hold_cpu(void)
 		(void *)&value, 4);
 
 	value = 0;
-	wcn_regmap_raw_write_bit(regmap, 0X20, value);
-	wcn_regmap_raw_write_bit(regmap, 0X24, value);
+	wcn_regmap_write(regmap, 0X20, value);
+	wcn_regmap_write(regmap, 0X24, value);
 	while (i < 3) {
 		gnss_read_data_from_phy_addr(base_addr + GNSS_CACHE_FLAG_ADDR,
 			(void *)&value, 4);
@@ -227,7 +227,7 @@ static int gnss_dump_cp_register_data(u32 addr, u32 len)
 			regmap = wcn_get_gnss_regmap(REGMAP_WCN_REG);
 		else
 			regmap = wcn_get_gnss_regmap(REGMAP_ANLG_WRAP_WCN);
-		wcn_regmap_raw_write_bit(regmap, ANLG_WCN_WRITE_ADDR, addr);
+		wcn_regmap_write(regmap, ANLG_WCN_WRITE_ADDR, addr);
 		for (i = 0; i < len / 4; i++) {
 			ptr = buf + i * 4;
 			wcn_regmap_read(regmap, ANLG_WCN_READ_ADDR, (u32 *)ptr);

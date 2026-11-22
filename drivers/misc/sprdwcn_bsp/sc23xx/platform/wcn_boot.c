@@ -1364,7 +1364,8 @@ int find_firmware_path(void)
 	if (strlen(BTWF_FIRMWARE_PATH) != 0)
 		return 0;
 
-	ret = parse_firmware_path(BTWF_FIRMWARE_PATH);
+	ret = parse_firmware_path("wcnmodem", BTWF_FIRMWARE_PATH,
+				  sizeof(BTWF_FIRMWARE_PATH));
 	if (ret != 0) {
 		WCN_ERR("can not find wcn partition\n");
 		return ret;

@@ -204,6 +204,63 @@ Watch-GKI 驱动审查
 * 以上镜像均完成离线校验。定时唤醒、eMMC 枚举、进入 ``/init``、
   正式 USB 接管及实际重启有待板上复测。
 
+2026-11-22 Linux 7.3.5 与 HyperOS 4
+====================================
+
+VP19 使用 HyperOS 4（Android 17）已进入用户态。根据该轮启动日志，
+在 Linux 7.3.5 上合入以下九项修复。
+
+* ashmem。恢复 ``/dev/ashmem`` 及 32 位兼容 ioctl，供 ROM 的
+  ``ApplicationSharedMemory`` 使用。
+* lmkd 与内存控制组。启用 PSI 及 memcg v1。ROM 可以在
+  ``/dev/memcg`` 挂载旧版内存控制器，同时保留 cgroup v2 层级。
+* eMMC。``CMD25`` 日志包含 Auto CMD23 错误，也观察到了普通命令
+  超时。保留 ADMA，由驱动显式发送 CMD23，并在数据错误后发 CMD12
+  到卡端恢复。板级配置使用带调谐的 HS200，上限为 100 MHz。
+* USB。启用 MUSB 的 peripheral 模式，以 PMIC VBUS 中断接收插拔。
+  Android vendor 的两份 USB init 脚本中共有十处 ``bcdDevice`` 使用
+  了 ConfigFS 会拒绝的 ``0xffff``，统一改为合法的 ``0x0100``。
+* 基带与 PM SYS。SIPC 保留带 ``struct page`` 的共享 DDR 映射，并
+  支持位于系统 RAM 范围外的片上 SRAM。cproc 按实际写入长度映射
+  固件区域，并在返回给加载器前完成写入排序。
+* WCN。Watch-GKI 的 ``e52e37157`` 和 ``ed66331b0`` 已修过 EROFS
+  目录项和路径截断。7.2 移植提交 ``59d91fdea81e`` 将目录回调迁移到
+  ``bool`` 接口后，遇到无关条目就结束了扫描。新版回调继续扫描至
+  匹配的 fstab，每次重试重新解析路径。Android 尚未建好分区别名时，
+  内建驱动可按板载 eMMC 的分区名找到 WCN 或 GNSS 固件。MMIO
+  syscon 的 SET/CLEAR 别名使用 32 位 ``regmap_write()``。
+* 按键。对设备树标记的 EIC 按键，在中断线程中采样引脚电平，
+  再切换到相反的触发电平，从而接收按下与松开事件。
+* 充电。按 GPIO 控制器的 phandle 和引脚参数换算编号。SC2721 的
+  CV 和 OVI 各自绑定实际的 PMIC GPIO 及中断。
+* 看门狗。将 SharkLE 系统看门狗注册到标准 watchdog 框架，以
+  ``/dev/watchdog`` 交给 Android ``watchdogd``。打开设备前由内核
+  线程喂狗，打开后由用户态接管。
+
+验证与封装
+----------
+
+* VP19 诊断配置的 ARM64 内核、DW99 DTB 和三个厂商模块完成八路
+  缓存构建。启用 PSI 和 memcg v1 后重新构建 Mali、蓝牙和 FM
+  模块，模块的 297、74、53 项导入符号 CRC 与该内核一致。
+* QEMU 用该 ROM 的二进制验证了 ashmem、PSI 触发器、混合 cgroup
+  挂载及 ``lmkd`` 启动。也验证了 USB 描述符、SIPC 的非 RAM 与
+  DDR 映射，以及三个厂商模块加载。WCN 路径解析用实际 vendor
+  fstab 检查了早期回退、挂载后的重试和带长度的目录项。
+* 本地 VP19 测试对为 ``vp19-recovery-7.3.5-nine-fixes.img`` 和
+  ``hyperos4-vp19-super-7.3.5-nine-fixes.raw.img``。Recovery 沿用
+  VP19 诊断 ramdisk 和设备树基线，内含 gzip 内核及 SPRD 头。Super
+  组合该 ROM 的 system 和更新过的 vendor，内含同构建的三个模块
+  及 USB init 修复。实机还需复测 eMMC、USB 枚举、基带和音频、
+  WCN、按键、充电及看门狗。
+
+处理解包后的 HyperOS 4 vendor 文件树时，可运行下列命令修正 USB
+init 脚本。打包 EROFS 时沿用原有的文件权限、属主和 SELinux 标签。
+
+.. code-block:: sh
+
+    python3 tools/fix_dw99_vendor_usb.py vendor-root
+
 复现构建
 ========
 

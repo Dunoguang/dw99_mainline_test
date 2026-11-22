@@ -14,198 +14,118 @@
  * GNU General Public License for more details.
  */
 
-#include <linux/delay.h>
-#include <linux/dirent.h>
+#include <linux/err.h>
 #include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/fs.h>
-#include <linux/fsnotify.h>
-#include <linux/fs_struct.h>
-#include <linux/module.h>
-#include <linux/path.h>
-#include <linux/stat.h>
-#include <linux/sched.h>
-#include <linux/slab.h>
-#include <linux/statfs.h>
+#include <linux/kernel.h>
+#include <linux/limits.h>
 #include <linux/string.h>
-#include <linux/types.h>
-#include <linux/unistd.h>
-#include <linux/uaccess.h>
-#include <linux/vmalloc.h>
 
-#include "mdbg_type.h"
 #include "wcn_parn_parser.h"
 
-#define ROOT_PATH "/"
-#define ETC_PATH "/etc"
-#define VENDOR_ETC_PATH "/vendor/etc"
-#define ETC_FSTAB "/etc/fstab"
-#define FSTAB_PATH_NUM 3
-#define CONF_COMMENT '#'
-#define CONF_LF '\n'
-#define CONF_DELIMITERS " =\n\r\t"
-#define CONF_VALUES_DELIMITERS "=\n\r\t"
-#define CONF_MAX_LINE_LEN 255
-static const char *prefix = "fstab.s";
-static char fstab_name[128];
-static char fstab_base[128];
-static char fstab_dir[FSTAB_PATH_NUM][32] = {
-			ROOT_PATH, ETC_PATH, VENDOR_ETC_PATH};
+static const char * const fstab_dirs[] = { "/", "/etc", "/vendor/etc" };
 
-static char *fgets(char *buf, int buf_len, struct file *fp)
-{
-	loff_t read_pos = fp->f_pos;
-	ssize_t ret;
-	size_t used;
-	char *newline;
-
-	ret = kernel_read(fp, buf, buf_len - 1, &read_pos);
-	if (ret <= 0)
-		return NULL;
-
-	newline = memchr(buf, '\n', ret);
-	used = newline ? newline - buf + 1 : ret;
-	buf[used] = '\0';
-	fp->f_pos += used;
-
-	return buf;
-}
-
-static int load_fstab_conf(const char *p_path, char *WCN_PATH)
-{
-	struct file *p_file;
-	char *p_name;
-	char line[CONF_MAX_LINE_LEN+1];
-	char *p;
-	char *temp;
-	bool match_flag;
-
-	match_flag = false;
-	p = line;
-	WCN_INFO("Attempt to load conf from %s\n", p_path);
-
-	p_file = filp_open(p_path, O_RDONLY, 0);
-	if (IS_ERR(p_file)) {
-		WCN_ERR("open file %s error not find\n",
-			p_path);
-		return PTR_ERR(p_file);
-	}
-
-	/* read line by line */
-	while (fgets(line, CONF_MAX_LINE_LEN+1, p_file) != NULL) {
-
-		if ((line[0] == CONF_COMMENT) || (line[0] == CONF_LF))
-			continue;
-
-		p = line;
-		p_name = strsep(&p, CONF_DELIMITERS);
-		if (p_name != NULL) {
-			temp = strstr(p_name, "userdata");
-			if (temp != NULL) {
-				/* WCN_PATH is a char* (no sizeof); copy prefix up to
-				 * "userdata" then append "wcnmodem" — no overlap, no
-				 * -Wrestrict. buffer is FIRMWARE_FILEPATHNAME_LENGTH_MAX
-				 */
-				size_t plen = strlen(p_name) - strlen(temp);
-				memcpy(WCN_PATH, p_name, plen);
-				memcpy(WCN_PATH + plen, "wcnmodem", sizeof("wcnmodem"));
-				match_flag = true;
-				break;
-			}
-		}
-	}
-
-	filp_close(p_file, NULL);
-	if (match_flag)
-		return 0;
-	else
-		return -1;
-}
-
-static int prefixcmp(const char *str, int namlen, const char *prefix)
-{
-	int i;
-
-	/* compare only within namlen; name may not be NUL-terminated
-	 * (erofs inline dirent, ext4 block dirent)
-	 */
-	for (i = 0; i < namlen; i++, str++, prefix++)
-		if (!*prefix)
-			return 0;
-		else if (*str != *prefix)
-			return (unsigned char)*prefix - (unsigned char)*str;
-
-	return *prefix ? 1 : 0;
-}
-
-static bool find_callback(struct dir_context *ctx, const char *name, int namlen,
-		     loff_t offset, u64 ino, unsigned int d_type)
-{
-	int tmp;
-
-	if (namlen <= 0)
-		return 0;
-
-	tmp = prefixcmp(name, namlen, prefix);
-	if (tmp == 0) {
-		if (strcmp(fstab_name, fstab_base) != 0)
-			return 0;
-		if (sizeof(fstab_name) > strlen(fstab_name) + namlen + 2)
-			strncat(fstab_name, name, namlen);
-		WCN_INFO("full fstab name %s\n", fstab_name);
-	}
-
-	return 0;
-}
-
-static struct dir_context ctx =  {
-	.actor = find_callback,
+struct wcn_fstab_entry {
+	struct dir_context ctx;
+	char name[NAME_MAX + 1];
 };
 
-int parse_firmware_path(char *firmware_path)
+static bool wcn_fstab_actor(struct dir_context *ctx, const char *name,
+			   int namelen, loff_t offset, u64 ino,
+			   unsigned int d_type)
 {
-	u32 ret = -1;
-	u32 loop;
-	struct file *file1;
+	struct wcn_fstab_entry *entry = container_of(ctx, struct wcn_fstab_entry,
+						    ctx);
+	static const char prefix[] = "fstab.s";
 
-	WCN_INFO("%s entry\n", __func__);
-	for (loop = 0; loop < FSTAB_PATH_NUM; loop++) {
-		file1 = NULL;
-		WCN_DEBUG("dir:%s: loop:%d\n", fstab_dir[loop], loop);
-		file1 = filp_open(fstab_dir[loop], O_DIRECTORY, 0);
-		if (IS_ERR(file1)) {
-			WCN_ERR("%s open error:%d\n",
-				fstab_dir[loop], IS_ERR(file1));
+	if (namelen < (int)sizeof(prefix) - 1 || namelen > NAME_MAX ||
+	    memcmp(name, prefix, sizeof(prefix) - 1))
+		return true;
+
+	memcpy(entry->name, name, namelen);
+	entry->name[namelen] = '\0';
+	return false;
+}
+
+static int wcn_fstab_partition(const char *fstab, const char *partition,
+			       char *path, size_t size)
+{
+	char line[256];
+	struct file *file;
+	loff_t pos = 0;
+	int ret = -ENOENT;
+
+	file = filp_open(fstab, O_RDONLY, 0);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+
+	for (;;) {
+		loff_t next = pos;
+		char *newline, *source, *last;
+		ssize_t len;
+		int written;
+
+		len = kernel_read(file, line, sizeof(line) - 1, &next);
+		if (len <= 0) {
+			if (len < 0)
+				ret = len;
+			break;
+		}
+
+		newline = memchr(line, '\n', len);
+		if (newline)
+			len = newline - line + 1;
+		line[len] = '\0';
+		pos += len;
+
+		source = skip_spaces(line);
+		source = strsep(&source, " \t\r\n");
+		if (source[0] != '/')
 			continue;
-		}
-		memset(fstab_name, 0, sizeof(fstab_name));
-		strscpy(fstab_name, fstab_dir[loop], sizeof(fstab_name));
-		if (strlen(fstab_name) > 1)
-			fstab_name[strlen(fstab_name)] = '/';
-		strscpy(fstab_base, fstab_name, sizeof(fstab_base));
-		iterate_dir(file1, &ctx);
-		fput(file1);
-		ret = load_fstab_conf(fstab_name, firmware_path);
-		WCN_INFO("%s:load conf ret %d\n", fstab_dir[loop], ret);
-		if (!ret) {
-			WCN_INFO("[%s]:%s\n", fstab_name, firmware_path);
-			return 0;
-		}
+		last = strrchr(source, '/');
+		if (strcmp(last + 1, "userdata"))
+			continue;
+
+		written = snprintf(path, size, "%.*s/%s", (int)(last - source),
+				   source, partition);
+		ret = written < size ? 0 : -ENAMETOOLONG;
+		break;
 	}
-	/* for yunos */
-	ret = load_fstab_conf(ETC_FSTAB, firmware_path);
-	if (!ret) {
-		WCN_INFO(ETC_FSTAB":%s !\n", firmware_path);
-		return 0;
+	fput(file);
+	return ret;
+}
+
+int parse_firmware_path(const char *partition, char *path, size_t size)
+{
+	size_t i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(fstab_dirs); i++) {
+		struct wcn_fstab_entry entry = { .ctx.actor = wcn_fstab_actor };
+		char fstab[sizeof("/vendor/etc/") + NAME_MAX];
+		const char *dir = fstab_dirs[i];
+		struct file *file;
+
+		file = filp_open(dir, O_RDONLY | O_DIRECTORY, 0);
+		if (IS_ERR(file))
+			continue;
+		ret = iterate_dir(file, &entry.ctx);
+		fput(file);
+		if (ret || !entry.name[0])
+			continue;
+
+		snprintf(fstab, sizeof(fstab), "%s%s%s", dir,
+			 i ? "/" : "", entry.name);
+		ret = wcn_fstab_partition(fstab, partition, path, size);
+		if (!ret)
+			return 0;
 	}
 
-	/*
-	 * Fallback: standard Android by-name partition link.  This works
-	 * regardless of the /vendor filesystem type (ext4 or erofs) and keeps
-	 * the trailing "wcnmodem" so the GNSS path derivation (parent path +
-	 * gpsgl/gpsbd) in wcn_integrate_boot.c keeps working.
-	 */
-	strcpy(firmware_path, "/dev/block/by-name/wcnmodem");
-	WCN_INFO("fallback firmware path %s\n", firmware_path);
-	return 0;
+	ret = wcn_fstab_partition("/etc/fstab", partition, path, size);
+	if (!ret)
+		return 0;
+
+	ret = snprintf(path, size, "/dev/block/by-name/%s", partition);
+	return ret < size ? 0 : -ENAMETOOLONG;
 }

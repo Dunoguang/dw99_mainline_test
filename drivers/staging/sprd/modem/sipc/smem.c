@@ -13,6 +13,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/genalloc.h>
+#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/mm.h>
@@ -57,7 +58,8 @@ struct smem_record {
 
 struct smem_map {
 	struct list_head map_list;
-	const void *mem;
+	void *mem;
+	bool iram;
 };
 
 static struct smem_phead	sipc_smem_phead;
@@ -218,46 +220,57 @@ static void *shmem_ram_vmap(phys_addr_t start, size_t size, bool noncached)
 	unsigned long flags;
 	phys_addr_t last;
 	pgprot_t prot;
+	bool iram;
 	void *vaddr;
 
 	if (!size || check_add_overflow(start, size - 1, &last) ||
 	    PHYS_PFN(last) - first_pfn >= UINT_MAX)
 		return NULL;
 
-	page_count = PHYS_PFN(last) - first_pfn + 1;
-	pages = kvmalloc_array(page_count, sizeof(*pages), GFP_KERNEL);
-	if (!pages)
+	iram = !pfn_valid(first_pfn);
+	if (iram && !noncached)
 		return NULL;
-
-	for (i = 0; i < page_count; i++) {
-		if (!pfn_valid(first_pfn + i))
-			goto out_pages;
-		pages[i] = pfn_to_page(first_pfn + i);
-	}
 
 	map = kmalloc(sizeof(*map), GFP_KERNEL);
 	if (!map)
-		goto out_pages;
+		return NULL;
 
-	/* The CP's control rings rely on Watch-GKI's uncached mapping. */
-	prot = noncached ? pgprot_noncached(PAGE_KERNEL) : PAGE_KERNEL;
-	vaddr = vmap(pages, page_count, VM_MAP, prot);
-	if (!vaddr) {
-		kfree(map);
-		goto out_pages;
+	if (iram) {
+		/*
+		 * The modem loader and PM SYS rings also live in on-chip SRAM.
+		 * Map that memory without requiring struct pages or aliasing RAM.
+		 */
+		vaddr = memremap(start, size, MEMREMAP_WC);
+	} else {
+		page_count = PHYS_PFN(last) - first_pfn + 1;
+		pages = kvmalloc_array(page_count, sizeof(*pages), GFP_KERNEL);
+		if (!pages)
+			goto free_map;
+		for (i = 0; i < page_count; i++) {
+			if (!pfn_valid(first_pfn + i))
+				break;
+			pages[i] = pfn_to_page(first_pfn + i);
+		}
+		/* Preserve the ordering and cache attributes of shared DDR. */
+		prot = noncached ? pgprot_noncached(PAGE_KERNEL) : PAGE_KERNEL;
+		vaddr = i == page_count ?
+			vmap(pages, page_count, VM_MAP, prot) : NULL;
+		kvfree(pages);
+		if (vaddr)
+			vaddr += offset_in_page(start);
 	}
+	if (!vaddr)
+		goto free_map;
 
-	kvfree(pages);
-	vaddr += offset_in_page(start);
 	map->mem = vaddr;
+	map->iram = iram;
 	spin_lock_irqsave(&smem_mappings_lock, flags);
 	list_add_tail(&map->map_list, &smem_mappings);
 	spin_unlock_irqrestore(&smem_mappings_lock, flags);
-
 	return vaddr;
 
-out_pages:
-	kvfree(pages);
+free_map:
+	kfree(map);
 	return NULL;
 }
 
@@ -273,7 +286,10 @@ void shmem_ram_unmap(const void *mem)
 
 		list_del(&map->map_list);
 		spin_unlock_irqrestore(&smem_mappings_lock, flags);
-		vunmap(mem - offset_in_page(mem));
+		if (map->iram)
+			memunmap(map->mem);
+		else
+			vunmap(map->mem - offset_in_page(map->mem));
 		kfree(map);
 		return;
 	}

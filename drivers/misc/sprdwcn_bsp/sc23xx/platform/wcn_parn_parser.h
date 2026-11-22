@@ -18,6 +18,8 @@
 #ifndef _WCN_PARN_PARSER
 #define _WCN_PARN_PARSER
 
-int parse_firmware_path(char *);
+#include <linux/types.h>
+
+int parse_firmware_path(const char *partition, char *path, size_t size);
 
 #endif

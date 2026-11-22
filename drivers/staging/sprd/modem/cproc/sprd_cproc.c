@@ -589,6 +589,8 @@ static ssize_t cproc_proc_write(struct file *filp,
 			unalign_memcpy(vmem,
 				       (void *)ctrl->iram_data,
 				       ctrl->iram_size);
+			/* Publish the IRAM bootstrap before the loader starts the CP. */
+			wmb();
 			shmem_ram_unmap(vmem);
 		}
 	} else {
@@ -605,32 +607,25 @@ static ssize_t cproc_proc_write(struct file *filp,
 	pr_debug("%s: write addr = 0x%08x, size = %lu\n!",
 		 __func__, base + offset, r);
 	count = min((size_t)(size - offset), count);
-	r = count, i = 0;
-	do {
+	r = count;
+	while (r) {
 		unsigned long ret, addr;
 		const char __user *pos;
-		u32 copy_size;
+		size_t done = count - r;
+		u32 copy_size = min_t(size_t, r, CPROC_VMALLOC_SIZE_LIMIT);
 
-		copy_size = CPROC_VMALLOC_SIZE_LIMIT;
-		addr = (base + offset + copy_size * i);
+		addr = (phys_addr_t)base + offset + done;
 
 		vmem = shmem_ram_vmap_nocache(addr, copy_size);
-		pr_debug("%s: write %d addr = 0x%lx, vmem = %p\n!",
-			 __func__, i, addr, vmem);
+		pr_debug("%s: write at 0x%lx, vmem = %p\n",
+			 __func__, addr, vmem);
 		if (!vmem) {
 			pr_err("Unable to map cproc base: 0x%lx\n", addr);
-			if (i > 0) {
-				*ppos += copy_size * i;
-				return copy_size * i;
-			} else {
-				return -ENOMEM;
-			}
+			*ppos += done;
+			return done ? (ssize_t)done : -ENOMEM;
 		}
 
-		if (r < copy_size)
-			copy_size = r;
-
-		pos = buf + CPROC_VMALLOC_SIZE_LIMIT * i;
+		pos = buf + done;
 		/* dst is aon sp iram, we must used cproc_proc_copy_from_user */
 		if (strstr(pdata->devname, "pm"))
 			ret = cproc_proc_copy_from_user(vmem,
@@ -640,16 +635,16 @@ static ssize_t cproc_proc_write(struct file *filp,
 			ret = unalign_copy_from_user(vmem,
 						     pos,
 						     copy_size);
-		if (ret) {
-			pr_err("%s: copy data from user err = %lu!\n",
-			       __func__, ret);
-			shmem_ram_unmap(vmem);
-			return CPROC_VMALLOC_SIZE_LIMIT * i + copy_size - ret;
-		}
+		/* Publish the image to the CP before returning to the loader. */
+		wmb();
 		shmem_ram_unmap(vmem);
+		if (ret) {
+			done += copy_size - ret;
+			*ppos += done;
+			return done ? (ssize_t)done : -EFAULT;
+		}
 		r -= copy_size;
-		i++;
-	} while (r > 0);
+	}
 
 	*ppos += count;
 	return count;

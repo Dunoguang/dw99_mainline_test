@@ -53,6 +53,7 @@ struct gpio_button_data {
 	bool key_pressed;
 	bool suspended;
 	bool debounce_use_hrtimer;
+	bool level_trigger;
 };
 
 struct gpio_keys_drvdata {
@@ -412,7 +413,7 @@ static irqreturn_t gpio_keys_gpio_isr(int irq, void *dev_id)
 {
 	struct gpio_button_data *bdata = dev_id;
 
-	BUG_ON(irq != bdata->irq);
+	BUG_ON(irq != bdata->irq && irq != bdata->wakeirq);
 
 	if (bdata->button->wakeup) {
 		const struct gpio_keys_button *button = bdata->button;
@@ -440,6 +441,49 @@ static irqreturn_t gpio_keys_gpio_isr(int irq, void *dev_id)
 	}
 
 	return IRQ_HANDLED;
+}
+
+/* EIC lines can detect only one level at a time. Arm the opposite level. */
+static int gpio_keys_level_type(struct gpio_button_data *bdata)
+{
+	int level = gpiod_get_raw_value_cansleep(bdata->gpiod);
+
+	if (level < 0)
+		return level;
+	return level ? IRQ_TYPE_LEVEL_LOW : IRQ_TYPE_LEVEL_HIGH;
+}
+
+static irqreturn_t gpio_keys_level_irq_thread(int irq, void *dev_id)
+{
+	struct gpio_button_data *bdata = dev_id;
+	int type, error;
+
+	type = gpio_keys_level_type(bdata);
+	if (type < 0)
+		type = irq_get_trigger_type(irq) == IRQ_TYPE_LEVEL_HIGH ?
+			IRQ_TYPE_LEVEL_LOW : IRQ_TYPE_LEVEL_HIGH;
+
+	error = irq_set_irq_type(irq, type);
+	if (error)
+		dev_warn_ratelimited(bdata->input->dev.parent,
+				     "failed to rearm level IRQ %d: %d\n",
+				     irq, error);
+
+	return gpio_keys_gpio_isr(irq, bdata);
+}
+
+static int gpio_keys_request_irq(struct device *dev,
+				 struct gpio_button_data *bdata,
+				 unsigned int irq, irq_handler_t handler,
+				 unsigned long flags, const char *desc)
+{
+	if (bdata->level_trigger)
+		return devm_request_threaded_irq(dev, irq, NULL,
+						gpio_keys_level_irq_thread,
+						flags | IRQF_ONESHOT, desc, bdata);
+
+	return devm_request_any_context_irq(dev, irq, handler, flags, desc,
+					    bdata);
 }
 
 static enum hrtimer_restart gpio_keys_irq_timer(struct hrtimer *t)
@@ -597,7 +641,17 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
 			      CLOCK_REALTIME, HRTIMER_MODE_REL);
 
 		isr = gpio_keys_gpio_isr;
-		irqflags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING;
+		bdata->level_trigger =
+			fwnode_property_read_bool(child, "gpio-key,level-trigger");
+		if (bdata->level_trigger) {
+			error = gpio_keys_level_type(bdata);
+			if (error < 0)
+				return dev_err_probe(dev, error,
+						     "failed to sample key GPIO\n");
+			irqflags = error;
+		} else {
+			irqflags = IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING;
+		}
 
 		switch (button->wakeup_event_action) {
 		case EV_ACT_ASSERTED:
@@ -616,6 +670,10 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
 			 */
 			break;
 		}
+		if (bdata->level_trigger && bdata->wakeup_trigger_type)
+			bdata->wakeup_trigger_type =
+				bdata->wakeup_trigger_type == IRQ_TYPE_EDGE_RISING ?
+				IRQ_TYPE_LEVEL_HIGH : IRQ_TYPE_LEVEL_LOW;
 	} else {
 		if (button->irq) {
 			bdata->irq = button->irq;
@@ -668,11 +726,11 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
 	 * If platform has specified that the button can be disabled,
 	 * we don't want it to share the interrupt line.
 	 */
-	if (!button->can_disable)
+	if (!button->can_disable && !bdata->level_trigger)
 		irqflags |= IRQF_SHARED;
 
-	error = devm_request_any_context_irq(dev, bdata->irq, isr, irqflags,
-					     desc, bdata);
+	error = gpio_keys_request_irq(dev, bdata, bdata->irq, isr, irqflags,
+				      desc);
 	if (error < 0) {
 		dev_err(dev, "Unable to claim irq %d; error %d\n",
 			bdata->irq, error);
@@ -695,8 +753,8 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
 	 * active during system suspend. See gpio_keys_button_enable_wakeup()
 	 * and gpio_keys_button_disable_wakeup().
 	 */
-	error = devm_request_any_context_irq(dev, bdata->wakeirq, isr,
-					     irqflags, wakedesc, bdata);
+	error = gpio_keys_request_irq(dev, bdata, bdata->wakeirq, isr,
+				      irqflags, wakedesc);
 	if (error < 0) {
 		dev_err(dev, "Unable to claim wakeirq %d; error %d\n",
 			bdata->irq, error);
@@ -984,12 +1042,11 @@ gpio_keys_button_disable_wakeup(struct gpio_button_data *bdata)
 		disable_irq(bdata->wakeirq);
 	}
 
-	/*
-	 * The trigger type is always both edges for gpio-based keys and we do
-	 * not support changing wakeup trigger for interrupt-based keys.
-	 */
-	if (bdata->wakeup_trigger_type) {
-		error = irq_set_irq_type(bdata->irq, IRQ_TYPE_EDGE_BOTH);
+	if (bdata->wakeup_trigger_type || bdata->level_trigger) {
+		int type = bdata->level_trigger ? gpio_keys_level_type(bdata) :
+						 IRQ_TYPE_EDGE_BOTH;
+
+		error = type < 0 ? type : irq_set_irq_type(bdata->irq, type);
 		if (error)
 			dev_warn(bdata->input->dev.parent,
 				 "failed to restore interrupt trigger for IRQ %d: %d\n",

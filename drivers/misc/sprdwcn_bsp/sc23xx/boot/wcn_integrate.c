@@ -356,16 +356,14 @@ static void wcn_regmap_write_bit(struct wcn_device *ctrl,
 }
 #endif
 
-void wcn_regmap_raw_write_bit(struct regmap *cur_regmap,
-				     u32 reg,
-				     unsigned int val)
+void wcn_regmap_write(struct regmap *cur_regmap, u32 reg, unsigned int val)
 {
 	int ret;
-	u32 val_tmp = val;
 
-	ret = regmap_raw_write(cur_regmap, reg, (const void *)&val_tmp, 4);
+	/* The SET and CLEAR aliases take an ordinary 32-bit register write. */
+	ret = regmap_write(cur_regmap, reg, val);
 	if (ret)
-		WCN_ERR("regmap_raw_write ret=%d\n", ret);
+		WCN_ERR("regmap write at 0x%x: %d\n", reg, ret);
 }
 
 /* addr_offset:some REGs has twice group, one read and another write */
@@ -454,9 +452,9 @@ void wcn_power_domain_set(struct wcn_device *wcn_dev, u32 set_type)
 			bitmap1 = 1 << 25;
 		}
 	}
-	wcn_regmap_raw_write_bit(wcn_dev->rmap[REGMAP_PMU_APB],
+	wcn_regmap_write(wcn_dev->rmap[REGMAP_PMU_APB],
 					 offset0, bitmap0);
-	wcn_regmap_raw_write_bit(wcn_dev->rmap[REGMAP_PMU_APB],
+	wcn_regmap_write(wcn_dev->rmap[REGMAP_PMU_APB],
 					 offset1, bitmap1);
 }
 
@@ -470,10 +468,10 @@ void wcn_xtl_auto_sel(bool enable)
 
 	if (enable) {
 		value |= 1 << 4;
-		wcn_regmap_raw_write_bit(regmap, 0x338, value);
+		wcn_regmap_write(regmap, 0x338, value);
 	} else {
 		value &= ~(1 << 4);
-		wcn_regmap_raw_write_bit(regmap, 0X338, value);
+		wcn_regmap_write(regmap, 0X338, value);
 	}
 }
 
@@ -555,7 +553,7 @@ void wcn_sys_soft_reset(void)
 			return;
 		}
 		offset  = 0X10b0;
-		wcn_regmap_raw_write_bit(wcn_dev->rmap[REGMAP_PMU_APB],
+		wcn_regmap_write(wcn_dev->rmap[REGMAP_PMU_APB],
 					 offset, bitmap);
 		WCN_INFO("finish\n");
 		usleep_range(WCN_CP_SOFT_RST_MIN_TIME,
@@ -573,10 +571,10 @@ void wcn_sys_ctrl_26m(bool enable)
 
 	if (enable) {
 		value &= ~(1 << 2);
-		wcn_regmap_raw_write_bit(regmap, 0X28, value);
+		wcn_regmap_write(regmap, 0X28, value);
 	} else {
 		value |= 1 << 2;
-		wcn_regmap_raw_write_bit(regmap, 0X28, value);
+		wcn_regmap_write(regmap, 0X28, value);
 	}
 }
 
@@ -592,18 +590,18 @@ void wcn_clock_ctrl(bool enable)
 	}
 	if (enable) {
 		value = WCN_LDO_EN;
-		wcn_regmap_raw_write_bit(regmap, 0x1044, value);
+		wcn_regmap_write(regmap, 0x1044, value);
 		value = WCN_FASTCHARGE_EN;
-		wcn_regmap_raw_write_bit(regmap, 0x1044, value);
+		wcn_regmap_write(regmap, 0x1044, value);
 		usleep_range(10, 20);
-		wcn_regmap_raw_write_bit(regmap, 0x2044, value);
+		wcn_regmap_write(regmap, 0x2044, value);
 		value = WCN_CLK_EN;
-		wcn_regmap_raw_write_bit(regmap, 0x1044, value);
+		wcn_regmap_write(regmap, 0x1044, value);
 	} else {
 		value = WCN_CLK_EN;
-		wcn_regmap_raw_write_bit(regmap, 0x2044, value);
+		wcn_regmap_write(regmap, 0x2044, value);
 		value = WCN_LDO_EN;
-		wcn_regmap_raw_write_bit(regmap, 0x2044, value);
+		wcn_regmap_write(regmap, 0x2044, value);
 	}
 }
 
@@ -646,7 +644,7 @@ void wcn_sys_soft_release(void)
 			return;
 		}
 		offset  = 0X20b0;
-		wcn_regmap_raw_write_bit(wcn_dev->rmap[REGMAP_PMU_APB],
+		wcn_regmap_write(wcn_dev->rmap[REGMAP_PMU_APB],
 					 offset, bitmap);
 		WCN_INFO("finish!\n");
 		usleep_range(WCN_CP_SOFT_RST_MIN_TIME,
@@ -671,7 +669,7 @@ void wcn_sys_deep_sleep_en(void)
 			WCN_ERR("no devices\n");
 			return;
 		}
-		wcn_regmap_raw_write_bit(rmap, 0x1244, 1 << 0);
+		wcn_regmap_write(rmap, 0x1244, 1 << 0);
 		WCN_INFO("finish!\n");
 	}
 }
@@ -822,18 +820,18 @@ void mdbg_hold_cpu(void)
 		regmap = wcn_get_btwf_regmap(REGMAP_ANLG_WRAP_WCN);
 	wcn_regmap_read(regmap, 0X20, &value);
 	value |= 1 << 3;
-	wcn_regmap_raw_write_bit(regmap, 0X20, value);
+	wcn_regmap_write(regmap, 0X20, value);
 
 	wcn_regmap_read(regmap, 0X24, &value);
 	value |= 1 << 2;
-	wcn_regmap_raw_write_bit(regmap, 0X24, value);
+	wcn_regmap_write(regmap, 0X24, value);
 
 	value = MDBG_CACHE_FLAG_VALUE;
 	init_addr = wcn_get_btwf_init_status_addr();
 	wcn_write_data_to_phy_addr(init_addr, (void *)&value, 4);
 	value = 0;
-	wcn_regmap_raw_write_bit(regmap, 0X20, value);
-	wcn_regmap_raw_write_bit(regmap, 0X24, value);
+	wcn_regmap_write(regmap, 0X20, value);
+	wcn_regmap_write(regmap, 0X24, value);
 	msleep(200);
 }
 

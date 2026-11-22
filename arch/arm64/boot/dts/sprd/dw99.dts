@@ -521,12 +521,13 @@
 				bus-width = <0x08>;
 				non-removable;
 				cap-mmc-hw-reset;
-				mmc-hs400-enhanced-strobe;
-				mmc-hs400-1_8v;
+				/* Use tuned HS200 for the eMMC command path on this board. */
 				mmc-hs200-1_8v;
+				max-frequency = <100000000>;
 				mmc-ddr-1_8v;
 				sprd,name = "sdio_emmc";
 				sprd,sdio-adma;
+				sprd,disable-auto-cmd23;
 				no-sdio;
 				no-sd;
 			};
@@ -552,6 +553,7 @@
 
 			usb@20200000 {
 				compatible = "sprd,usb";
+				status = "okay";
 				reg = <0x00 0x20200000 0x00 0x2000>;
 				interrupts = <0x00 0x37 0x04>;
 				interrupt-names = "mc";
@@ -560,7 +562,7 @@
 				phy-type = "usb20_sprd_phy";
 				usb-phy = <0x27>;
 				phy-names = "usb";
-				dr-mode = "peripheral";
+				dr_mode = "peripheral";
 				sprd,cable-detection-method = "typec";
 				sprd,vbus-gpios = <&gpio_controller_280 0x00 0x00>;
 			};

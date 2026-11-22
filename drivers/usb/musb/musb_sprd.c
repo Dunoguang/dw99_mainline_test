@@ -30,6 +30,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/usb.h>
+#include <linux/usb/otg.h>
 #include <linux/usb/phy.h>
 #include <linux/usb/sprd_usb.h>
 #include <linux/usb/charger.h>
@@ -67,6 +68,7 @@ struct sprd_glue {
 	bool			pwr_collapse;
 	bool			pwr_collapse_por;
 
+	bool			peripheral_only;
 	enum usb_dr_mode		dr_mode;
 	enum usb_dr_mode		wq_mode;
 	uint32_t		ref_clk_rate;
@@ -232,7 +234,9 @@ static int sprd_musb_init(struct musb *musb)
 {
 	struct sprd_glue *glue = dev_get_drvdata(musb->controller->parent);
 
-	register_ext_notifier(&glue->hot_plug_nb);
+	/* Peripheral ports get cable events from the VBUS IRQ. */
+	if (!glue->peripheral_only && glue->hot_plug_nb.notifier_call)
+		register_ext_notifier(&glue->hot_plug_nb);
 
 	musb->phy = glue->phy;
 	musb->xceiv = glue->xceiv;
@@ -253,7 +257,8 @@ static int sprd_musb_exit(struct musb *musb)
 		disable_irq_nosync(glue->usbid_irq);
 	if (glue->vbus_irq >= 0)
 		disable_irq_nosync(glue->vbus_irq);
-	unregister_ext_notifier(&glue->hot_plug_nb);
+	if (!glue->peripheral_only && glue->hot_plug_nb.notifier_call)
+		unregister_ext_notifier(&glue->hot_plug_nb);
 
 	return 0;
 }
@@ -430,7 +435,9 @@ static int sprd_musb_ext_notifier(struct notifier_block *nb,
 	struct sprd_glue *glue = container_of(nb, struct sprd_glue,
 							 hot_plug_nb);
 	unsigned long flags;
-	int value = gpio_get_value(glue->gpio_device);
+
+	if (READ_ONCE(glue->stopping) || IS_ERR_OR_NULL(READ_ONCE(glue->musb)))
+		return NOTIFY_DONE;
 
 	switch (action) {
 	case CABLE_STATUS_DEV_CONN:
@@ -446,7 +453,7 @@ static int sprd_musb_ext_notifier(struct notifier_block *nb,
 			(glue->dr_mode == USB_DR_MODE_PERIPHERAL))
 			return NOTIFY_DONE;
 
-		if (value == 1)
+		if (gpio_get_value_cansleep(glue->gpio_device) > 0)
 			return NOTIFY_DONE;
 
 		spin_lock_irqsave(&glue->lock, flags);
@@ -509,7 +516,7 @@ static int musb_sprd_resume_child(struct device *dev, void *data)
 {
 	int ret;
 
-	ret = pm_runtime_get_sync(dev);
+	ret = pm_runtime_resume_and_get(dev);
 	if (ret) {
 		dev_err(dev, "musb child device enters resume failed!!!\n");
 		return ret;
@@ -523,7 +530,7 @@ static int musb_sprd_suspend_child(struct device *dev, void *data)
 	int ret, cnt = 100;
 
 	ret = pm_runtime_put_sync(dev);
-	if (ret) {
+	if (ret < 0) {
 		dev_err(dev, "enters suspend failed, ret = %d\n", ret);
 		return ret;
 	}
@@ -633,7 +640,8 @@ static void sprd_musb_work(struct work_struct *work)
 	dev_dbg(glue->dev, "%s enter: vbus = %d mode = %d\n",
 			__func__, glue->vbus_active, glue->dr_mode);
 
-	disable_irq_nosync(glue->vbus_irq);
+	if (glue->vbus_irq >= 0)
+		disable_irq_nosync(glue->vbus_irq);
 	if (glue->vbus_active) {
 		if (glue->dr_mode == USB_DR_MODE_PERIPHERAL)
 			usb_gadget_set_state(&musb->g, USB_STATE_ATTACHED);
@@ -671,7 +679,7 @@ static void sprd_musb_work(struct work_struct *work)
 		if (glue->dr_mode == USB_DR_MODE_HOST)
 			MUSB_HST_MODE(musb);
 
-		ret = pm_runtime_get_sync(glue->dev);
+		ret = pm_runtime_resume_and_get(glue->dev);
 		if (ret) {
 			spin_lock_irqsave(&glue->lock, flags);
 			glue->dr_mode = USB_DR_MODE_UNKNOWN;
@@ -737,7 +745,7 @@ static void sprd_musb_work(struct work_struct *work)
 
 		MUSB_DEV_MODE(musb);
 		ret = pm_runtime_put_sync(glue->dev);
-		if (ret) {
+		if (ret < 0) {
 			dev_err(glue->dev, "musb sprd suspend failed!\n");
 			goto end;
 		}
@@ -755,7 +763,8 @@ static void sprd_musb_work(struct work_struct *work)
 		goto end;
 	}
 end:
-	enable_irq(glue->vbus_irq);
+	if (glue->vbus_irq >= 0)
+		enable_irq(glue->vbus_irq);
 }
 
 static irqreturn_t musb_sprd_vbus_handler(int irq, void *dev_id)
@@ -767,7 +776,9 @@ static irqreturn_t musb_sprd_vbus_handler(int irq, void *dev_id)
 	if (READ_ONCE(glue->stopping) || !musb)
 		return IRQ_HANDLED;
 
-	value = !!gpio_get_value(glue->gpio_device);
+	value = gpio_get_value_cansleep(glue->gpio_device);
+	if (value < 0)
+		return IRQ_HANDLED;
 	dev_info(glue->dev, "%s called vbus = %d\n", __func__, value);
 	irq_set_irq_type(irq,
 		value ? IRQ_TYPE_LEVEL_LOW : IRQ_TYPE_LEVEL_HIGH);
@@ -1045,6 +1056,49 @@ static void musb_sprd_stop_events(struct sprd_glue *glue)
 		gpio_free(glue->gpio_device);
 }
 
+static int musb_sprd_port_mode(struct device *dev)
+{
+	enum usb_dr_mode mode = usb_get_dr_mode(dev);
+	const char *legacy;
+
+	if (mode == USB_DR_MODE_UNKNOWN &&
+	    !of_property_read_string(dev->of_node, "dr-mode", &legacy)) {
+		if (!strcmp(legacy, "peripheral"))
+			mode = USB_DR_MODE_PERIPHERAL;
+		else if (!strcmp(legacy, "host"))
+			mode = USB_DR_MODE_HOST;
+		else if (!strcmp(legacy, "otg"))
+			mode = USB_DR_MODE_OTG;
+	}
+
+	switch (mode) {
+	case USB_DR_MODE_PERIPHERAL:
+		if (IS_ENABLED(CONFIG_USB_MUSB_GADGET) ||
+		    IS_ENABLED(CONFIG_USB_MUSB_DUAL_ROLE))
+			return MUSB_PORT_MODE_GADGET;
+		break;
+	case USB_DR_MODE_HOST:
+		if (IS_ENABLED(CONFIG_USB_MUSB_HOST) ||
+		    IS_ENABLED(CONFIG_USB_MUSB_DUAL_ROLE))
+			return MUSB_PORT_MODE_HOST;
+		break;
+	case USB_DR_MODE_OTG:
+		if (IS_ENABLED(CONFIG_USB_MUSB_DUAL_ROLE))
+			return MUSB_PORT_MODE_DUAL_ROLE;
+		break;
+	case USB_DR_MODE_UNKNOWN:
+		if (IS_ENABLED(CONFIG_USB_MUSB_GADGET))
+			return MUSB_PORT_MODE_GADGET;
+		if (IS_ENABLED(CONFIG_USB_MUSB_HOST))
+			return MUSB_PORT_MODE_HOST;
+		if (IS_ENABLED(CONFIG_USB_MUSB_DUAL_ROLE))
+			return MUSB_PORT_MODE_DUAL_ROLE;
+		break;
+	}
+
+	return -EINVAL;
+}
+
 static int musb_sprd_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1060,15 +1114,12 @@ static int musb_sprd_probe(struct platform_device *pdev)
 	if (!glue)
 		return -ENOMEM;
 
+	ret = musb_sprd_port_mode(dev);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "unsupported MUSB port mode\n");
 	memset(&pdata, 0, sizeof(pdata));
-	if (IS_ENABLED(CONFIG_USB_MUSB_GADGET))
-		pdata.mode = MUSB_PORT_MODE_GADGET;
-	else if (IS_ENABLED(CONFIG_USB_MUSB_HOST))
-		pdata.mode = MUSB_PORT_MODE_HOST;
-	else if (IS_ENABLED(CONFIG_USB_MUSB_DUAL_ROLE))
-		pdata.mode = MUSB_PORT_MODE_DUAL_ROLE;
-	else
-		dev_err(&pdev->dev, "Invalid or missing 'dr_mode' property\n");
+	pdata.mode = ret;
+	glue->peripheral_only = pdata.mode == MUSB_PORT_MODE_GADGET;
 
 	dev_info(dev, "musb probe mode=%d\n", pdata.mode);
 
@@ -1166,8 +1217,7 @@ static int musb_sprd_probe(struct platform_device *pdev)
 		glue->gpio_otg = -1;
 	}
 
-	if (IS_ENABLED(CONFIG_USB_MUSB_HOST) ||
-		IS_ENABLED(CONFIG_USB_MUSB_DUAL_ROLE)) {
+	if (pdata.mode != MUSB_PORT_MODE_GADGET) {
 		ret = of_get_named_gpio(node, "sprd,usb-id-gpios", 0);
 		if (ret < 0) {
 			dev_err(dev, "fail to get usb-id-gpio\n");

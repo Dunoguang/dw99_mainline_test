@@ -10,6 +10,8 @@
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
  */
+#include <linux/blkdev.h>
+#include <linux/of.h>
 #include "linux/gnss.h"
 
 #include "wcn_misc.h"
@@ -18,6 +20,7 @@
 #include "wcn_gnss.h"
 #include "wcn_procfs.h"
 #include "../platform/gnss/gnss_common.h"
+#include "../platform/wcn_parn_parser.h"
 extern void gnss_file_path_set(char *buf);
 
 static DEFINE_MUTEX(marlin_lock);
@@ -34,8 +37,6 @@ s_wifi_efuse_id[WCN_PLATFORM_TYPE][WIFI_EFUSE_BLOCK_COUNT] = {
 static const u32 s_wifi_efuse_default_value[WIFI_EFUSE_BLOCK_COUNT] = {
 0x11111111, 0x22222222, 0x33333333};	/* Until now, the value is error */
 
-static char gnss_firmware_parent_path[FIRMWARE_FILEPATHNAME_LENGTH_MAX];
-static char firmware_file_name[FIRMWARE_FILEPATHNAME_LENGTH_MAX];
 static  u32 s_gnss_efuse_id[GNSS_EFUSE_BLOCK_COUNT] = {40, 42, 43};
 
 struct sprdwcn_gnss_ops *gnss_ops;
@@ -65,38 +66,6 @@ void wcn_device_poweroff(void)
 
 	mutex_unlock(&marlin_lock);
 	WCN_INFO("all subsys power off finish!\n");
-}
-
-static int wcn_get_firmware_path(char *firmwarename, char *firmware_path)
-{
-	if (firmwarename == NULL || firmware_path == NULL)
-		return -EINVAL;
-
-	memset(firmware_path, 0, FIRMWARE_FILEPATHNAME_LENGTH_MAX);
-	if (strcmp(firmwarename, WCN_MARLIN_DEV_NAME) == 0) {
-		if (parse_firmware_path(firmware_path))
-			return -EINVAL;
-	} else if (strcmp(firmwarename, WCN_GNSS_DEV_NAME) == 0) {
-		int folder_path_length = 0;
-		/*
-		 * GNSS firmware path is the same as BTWF
-		 * But the function parse_firmware_path return path
-		 * includes filename of wcnmodem
-		 */
-		if (parse_firmware_path(firmware_path))
-			return -EINVAL;
-		folder_path_length = strlen(firmware_path)
-			-strlen(WCN_BTWF_FILENAME);
-		*(firmware_path + folder_path_length) = 0;
-		strcpy(gnss_firmware_parent_path, firmware_path);
-
-	} else
-		return -EINVAL;
-
-	WCN_INFO("wcn_dev->firmware_path:%s\n",
-		firmware_path);
-
-	return 0;
 }
 
 /*judge status of sbuf until timeout*/
@@ -282,8 +251,64 @@ static void gnss_write_version_data(void)
 	WCN_INFO("finish\n");
 }
 
-static int wcn_load_firmware_img(struct wcn_device *wcn_dev,
-				 const char *path, unsigned int len)
+#if IS_BUILTIN(CONFIG_SC2342_INTEG) && IS_ENABLED(CONFIG_BLOCK)
+static int wcn_match_emmc_partition(struct device *dev, const void *data)
+{
+	struct block_device *bdev = dev_to_bdev(dev);
+	const struct partition_meta_info *info = bdev->bd_meta_info;
+	const char *name = data;
+	struct device *parent;
+
+	if (!bdev_is_partition(bdev) || !info ||
+	    strcmp((const char *)info->volname, name))
+		return 0;
+
+	/* Limit lookup to the soldered eMMC on the Spreadtrum controller. */
+	for (parent = dev->parent; parent; parent = parent->parent) {
+		if (of_device_is_compatible(parent->of_node, "sprd,sdhc-r10"))
+			return of_property_read_bool(parent->of_node, "non-removable");
+	}
+
+	return 0;
+}
+
+static struct file *wcn_open_emmc_partition(const char *name, char *path,
+					    size_t size)
+{
+	struct device *dev;
+	struct file *file;
+
+	dev = class_find_device(&block_class, NULL, name, wcn_match_emmc_partition);
+	if (!dev)
+		return ERR_PTR(-ENOENT);
+
+	file = bdev_file_open_by_dev(dev->devt, BLK_OPEN_READ, NULL, NULL);
+	if (!IS_ERR(file))
+		snprintf(path, size, "/dev/block/%s", dev_name(dev));
+	put_device(dev);
+	return file;
+}
+#endif
+
+static struct file *wcn_open_partition(const char *name, char *path, size_t size)
+{
+	struct file *file;
+	int ret;
+
+	ret = parse_firmware_path(name, path, size);
+	if (ret)
+		return ERR_PTR(ret);
+
+	file = filp_open(path, O_RDONLY, 0);
+#if IS_BUILTIN(CONFIG_SC2342_INTEG) && IS_ENABLED(CONFIG_BLOCK)
+	if (IS_ERR(file) && PTR_ERR(file) == -ENOENT)
+		file = wcn_open_emmc_partition(name, path, size);
+#endif
+	return file;
+}
+
+static int wcn_load_firmware_img(struct wcn_device *wcn_dev, char *path,
+				 const char *partition, unsigned int len)
 {
 	ssize_t read_len;
 	int i, ret;
@@ -296,7 +321,11 @@ static int wcn_load_firmware_img(struct wcn_device *wcn_dev,
 		return -EINVAL;
 
 	for (i = 1; ; i++) {
-		file = filp_open(path, O_RDONLY, 0);
+		if (partition)
+			file = wcn_open_partition(partition, path,
+						  sizeof(wcn_dev->firmware_path));
+		else
+			file = filp_open(path, O_RDONLY, 0);
 		if (!IS_ERR(file))
 			break;
 
@@ -354,83 +383,37 @@ out_file:
 	return ret;
 }
 
-static int wcn_load_firmware_data(struct wcn_device *wcn_dev)
-{
-	bool is_gnss;
-
-	WCN_INFO("entry\n");
-
-	if (!wcn_dev)
-		return -EINVAL;
-	if (strlen(wcn_dev->firmware_path) == 0) {
-		/* get firmware path */
-		if (wcn_get_firmware_path(wcn_dev->name,
-					  wcn_dev->firmware_path) < 0) {
-			WCN_ERR("wcn_get_firmware path Failed!\n");
-			return -EINVAL;
-		}
-		WCN_INFO("firmware path=%s\n", wcn_dev->firmware_path);
-	}
-	is_gnss = wcn_dev_is_gnss(wcn_dev);
-	if (is_gnss) {
-		{
-			size_t plen = strlen(gnss_firmware_parent_path);
-			size_t elen = strlen(wcn_dev->firmware_path_ext);
-			if (plen + elen < sizeof(wcn_dev->firmware_path)) {
-				memcpy(wcn_dev->firmware_path, gnss_firmware_parent_path, plen);
-				memcpy(wcn_dev->firmware_path + plen, wcn_dev->firmware_path_ext, elen);
-				wcn_dev->firmware_path[plen + elen] = '\0';
-			}
-		}
-		WCN_INFO("gnss path=%s\n", wcn_dev->firmware_path);
-		gnss_file_path_set(wcn_dev->firmware_path);
-	}
-
-	return wcn_load_firmware_img(wcn_dev, wcn_dev->firmware_path,
-				     wcn_dev->file_length);
-}
-
-/*
- * This function is used to use the firmware subsystem
- * to load the wcn image.And at the same time support
- * for reading from the partition image.The first way
- * to use the first.
- */
 static int wcn_download_image(struct wcn_device *wcn_dev)
 {
 	const struct firmware *firmware;
-	bool is_marlin;
+	const char *partition;
+	char name[32];
 	int err;
 
-	is_marlin = wcn_dev_is_marlin(wcn_dev);
-	memset(firmware_file_name, 0, FIRMWARE_FILEPATHNAME_LENGTH_MAX);
+	if (wcn_dev_is_marlin(wcn_dev))
+		partition = WCN_BTWF_FILENAME;
+	else if (s_wcn_device.gnss_type == WCN_GNSS_TYPE_GL)
+		partition = WCN_GNSS_FILENAME;
+	else if (s_wcn_device.gnss_type == WCN_GNSS_TYPE_BD)
+		partition = WCN_GNSS_BD_FILENAME;
+	else
+		return -EINVAL;
 
-	if (!is_marlin) {
-		if (s_wcn_device.gnss_type == WCN_GNSS_TYPE_GL)
-			strcpy(firmware_file_name, WCN_GNSS_FILENAME);
-		else if (s_wcn_device.gnss_type == WCN_GNSS_TYPE_BD)
-			strcpy(firmware_file_name, WCN_GNSS_BD_FILENAME);
-		else
-			return -EINVAL;
-	}
-
-	if (is_marlin)
-		strcpy(firmware_file_name, WCN_BTWF_FILENAME);
-
-	strcat(firmware_file_name, ".bin");
-	WCN_INFO("loading image [%s] from firmware subsystem ...\n",
-			firmware_file_name);
-	err = request_firmware_direct(&firmware, firmware_file_name, NULL);
+	snprintf(name, sizeof(name), "%s.bin", partition);
+	WCN_INFO("loading image [%s] from firmware subsystem ...\n", name);
+	err = request_firmware_direct(&firmware, name, NULL);
 	if (err) {
-		WCN_INFO("firmware %s unavailable (%d), trying partition\n",
-			 firmware_file_name, err);
-		err = wcn_load_firmware_data(wcn_dev);
+		WCN_INFO("firmware %s unavailable (%d), trying partition\n", name, err);
+		err = wcn_load_firmware_img(wcn_dev, wcn_dev->firmware_path,
+					    partition, wcn_dev->file_length);
+		if (!err && wcn_dev_is_gnss(wcn_dev))
+			gnss_file_path_set(wcn_dev->firmware_path);
 		return err > 0 ? -EINVAL : err;
 	}
 
 	if (!firmware->size || firmware->size > wcn_dev->maxsz) {
 		WCN_ERR("image %s length %zu exceeds firmware region or is empty\n",
-			firmware_file_name, firmware->size);
+			name, firmware->size);
 		err = -EINVAL;
 	} else {
 		err = wcn_write_data_to_phy_addr(wcn_dev->base_addr,
@@ -438,7 +421,7 @@ static int wcn_download_image(struct wcn_device *wcn_dev)
 						firmware->size);
 		if (!err)
 			WCN_INFO("loaded image %s (%zu bytes)\n",
-				 firmware_file_name, firmware->size);
+				 name, firmware->size);
 	}
 
 	release_firmware(firmware);
@@ -459,7 +442,7 @@ static int wcn_download_image_new(struct wcn_device *wcn_dev)
 			gnss_file_path_set(file);
 		}
 		WCN_INFO("load config file:%s\n", file);
-		ret = wcn_load_firmware_img(wcn_dev, file,
+		ret = wcn_load_firmware_img(wcn_dev, file, NULL,
 					    wcn_dev->file_length);
 
 		/* For gnss fix file path isn't fit with actual file type */
@@ -470,7 +453,7 @@ static int wcn_download_image_new(struct wcn_device *wcn_dev)
 				file = wcn_dev->file_path_ext;
 			gnss_file_path_set(file);
 			WCN_INFO("load config file:%s\n", file);
-			ret = wcn_load_firmware_img(wcn_dev, file,
+			ret = wcn_load_firmware_img(wcn_dev, file, NULL,
 						     wcn_dev->file_length);
 		}
 		return ret > 0 ? -EINVAL : ret;
@@ -726,7 +709,7 @@ int wcn_proc_native_stop(void *arg)
 		WCN_INFO("ctrl_shutdown_reg[%d] = 0x%x, val=0x%x\n",
 				iloop_index, reg_read, val);
 
-		wcn_regmap_raw_write_bit(wcn_dev->rmap[type],
+		wcn_regmap_write(wcn_dev->rmap[type],
 				wcn_dev->ctrl_shutdown_reg[iloop_index],
 				wcn_dev->ctrl_shutdown_value[iloop_index]);
 		udelay(wcn_dev->ctrl_shutdown_us_delay[iloop_index]);
