@@ -467,7 +467,7 @@ int kbase_debug_job_fault_dev_init(struct kbase_device *kbdev)
 	spin_lock_init(&kbdev->job_fault_event_lock);
 
 	kbdev->job_fault_resume_workq = alloc_workqueue(
-			"kbase_job_fault_resume_work_queue", WQ_MEM_RECLAIM, 1);
+			"kbase_job_fault_resume", WQ_PERCPU | WQ_MEM_RECLAIM, 1);
 	if (!kbdev->job_fault_resume_workq)
 		return -ENOMEM;
 

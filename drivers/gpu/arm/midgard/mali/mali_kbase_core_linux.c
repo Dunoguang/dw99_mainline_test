@@ -73,6 +73,7 @@
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/mm.h>
 #include <linux/compat.h>	/* is_compat_task/in_compat_syscall */
 #include <linux/mman.h>
@@ -248,40 +249,29 @@ static struct kbase_device *to_kbase_device(struct device *dev)
 
 static int assign_irqs(struct platform_device *pdev)
 {
+	static const char * const irq_names[] = {
+		[JOB_IRQ_TAG] = "JOB",
+		[MMU_IRQ_TAG] = "MMU",
+		[GPU_IRQ_TAG] = "GPU",
+	};
 	struct kbase_device *kbdev = to_kbase_device(&pdev->dev);
 	int i;
 
 	if (!kbdev)
 		return -ENODEV;
 
-	/* 3 IRQ resources */
-	for (i = 0; i < 3; i++) {
-		struct resource *irq_res;
-		int irqtag;
+	for (i = 0; i < ARRAY_SIZE(irq_names); i++) {
+		int irq;
 
-		irq_res = platform_get_resource(pdev, IORESOURCE_IRQ, i);
-		if (!irq_res) {
-			dev_err(kbdev->dev, "No IRQ resource at index %d\n", i);
-			return -ENOENT;
-		}
+		if (pdev->dev.of_node)
+			irq = platform_get_irq_byname(pdev, irq_names[i]);
+		else
+			irq = platform_get_irq(pdev, i);
+		if (irq < 0)
+			return irq;
 
-#ifdef CONFIG_OF
-		if (!strncmp(irq_res->name, "JOB", 4)) {
-			irqtag = JOB_IRQ_TAG;
-		} else if (!strncmp(irq_res->name, "MMU", 4)) {
-			irqtag = MMU_IRQ_TAG;
-		} else if (!strncmp(irq_res->name, "GPU", 4)) {
-			irqtag = GPU_IRQ_TAG;
-		} else {
-			dev_err(&pdev->dev, "Invalid irq res name: '%s'\n",
-				irq_res->name);
-			return -EINVAL;
-		}
-#else
-		irqtag = i;
-#endif /* CONFIG_OF */
-		kbdev->irqs[irqtag].irq = irq_res->start;
-		kbdev->irqs[irqtag].flags = irq_res->flags & IRQF_TRIGGER_MASK;
+		kbdev->irqs[i].irq = irq;
+		kbdev->irqs[i].flags = irq_get_trigger_type(irq);
 	}
 
 	return 0;
@@ -3539,12 +3529,11 @@ static int kbase_device_debugfs_init(struct kbase_device *kbdev)
 	kbasep_trace_debugfs_init(kbdev);
 #endif /* KBASE_TRACE_ENABLE */
 
-#ifdef CONFIG_MALI_DEVFREQ
-#ifdef CONFIG_DEVFREQ_THERMAL
+#if defined(CONFIG_MALI_DEVFREQ) && defined(CONFIG_DEVFREQ_THERMAL) && \
+	!defined(CONFIG_SPRD_GPU_COOLING_DEVICE)
 	if (kbdev->inited_subsys & inited_devfreq)
 		kbase_ipa_debugfs_init(kbdev);
-#endif /* CONFIG_DEVFREQ_THERMAL */
-#endif /* CONFIG_MALI_DEVFREQ */
+#endif
 
 #ifdef CONFIG_DEBUG_FS
 	debugfs_create_file("serialize_jobs", S_IRUGO | S_IWUSR,

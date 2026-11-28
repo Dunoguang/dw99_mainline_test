@@ -145,12 +145,17 @@ static const char *err2str(s8 error)
 void sprdwl_cmd_init(void)
 {
 	struct sprdwl_cmd *cmd = &g_sprdwl_cmd;
-	/* memset(cmd, 0, sizeof(*cmd)); */
+
 	cmd->data = NULL;
+	cmd->cmd_id = 0;
+	cmd->mstime = 0;
 	spin_lock_init(&cmd->lock);
 	mutex_init(&cmd->cmd_lock);
 	init_waitqueue_head(&cmd->waitq);
-	cmd->init_ok = 1;
+	/* A deferred probe may have left the exit bias in refcnt. */
+	atomic_set(&cmd->refcnt, 0);
+	/* Publish the command state to sprdwl_rx_rsp_process(). */
+	smp_store_release(&cmd->init_ok, 1);
 }
 
 void sprdwl_cmd_wake_upall(void)
@@ -191,6 +196,7 @@ void sprdwl_cmd_deinit(void)
 	unsigned long timeout;
 	struct sprdwl_cmd *cmd = &g_sprdwl_cmd;
 
+	WRITE_ONCE(cmd->init_ok, 0);
 	atomic_add(SPRDWL_CMD_EXIT_VAL, &cmd->refcnt);
 	wake_up_all(&cmd->waitq);
 	timeout = jiffies + msecs_to_jiffies(1000);
@@ -210,7 +216,7 @@ static int sprdwl_cmd_lock(struct sprdwl_cmd *cmd)
 	if (atomic_inc_return(&cmd->refcnt) >= SPRDWL_CMD_EXIT_VAL) {
 		atomic_dec(&cmd->refcnt);
 		pr_err("%s failed\n", __func__);
-		return -1;
+		return -ESHUTDOWN;
 	}
 	mutex_lock(&cmd->cmd_lock);
 
@@ -287,7 +293,8 @@ static int sprdwl_timeout_recv_rsp(struct sprdwl_priv *priv,
 	struct sprdwl_cmd *cmd = &g_sprdwl_cmd;
 
 	ret = wait_event_timeout(cmd->waitq,
-				 (cmd->data || priv->if_ops->is_exit()),
+				 cmd->data || priv->if_ops->is_exit() ||
+				 atomic_read(&cmd->refcnt) >= SPRDWL_CMD_EXIT_VAL,
 				 msecs_to_jiffies(timeout));
 	if (!ret) {
 		wiphy_err(priv->wiphy, "[%s]timeout\n", cmd2str(cmd->cmd_id));
@@ -312,21 +319,23 @@ int sprdwl_cmd_send_recv(struct sprdwl_priv *priv,
 			 struct sprdwl_msg_buf *msg,
 			 unsigned int timeout, u8 *rbuf, u16 *rlen)
 {
-	u8 cmd_id;
+	u8 cmd_id, mode;
 	u16 plen;
-	int ret = 0;
+	int ret;
 	struct sprdwl_cmd *cmd = &g_sprdwl_cmd;
 	struct sprdwl_cmd_hdr *hdr;
 
-	if (sprdwl_cmd_lock(cmd)) {
-		priv->if_ops->free_msg_buf(priv->hw_intf, msg);
+	ret = sprdwl_cmd_lock(cmd);
+	if (ret) {
 		dev_kfree_skb(msg->skb);
+		priv->if_ops->free_msg_buf(priv->hw_intf, msg);
 		if (rlen)
 			*rlen = 0;
-		goto out;
+		return ret;
 	}
 	hdr = (struct sprdwl_cmd_hdr *)msg->skb->data;
 	cmd_id = hdr->cmd_id;
+	mode = hdr->common.mode;
 
 	ret = sprdwl_cmd_send_to_ic(priv, msg);
 	if (ret) {
@@ -343,9 +352,8 @@ int sprdwl_cmd_send_recv(struct sprdwl_priv *priv,
 		}
 	} else
 		wiphy_err(priv->wiphy, "mode %d [%s]rsp timeout\n",
-			  hdr->common.mode, cmd2str(cmd_id));
+			  mode, cmd2str(cmd_id));
 	sprdwl_cmd_unlock(cmd);
-out:
 	return ret;
 }
 
@@ -356,7 +364,7 @@ int sprdwl_get_fw_info(struct sprdwl_priv *priv)
 	struct sprdwl_msg_buf *msg;
 	struct sprdwl_cmd_fw_info *p;
 	u16 r_len = sizeof(*p);
-	u8 r_buf[r_len];
+	u8 r_buf[sizeof(*p)] = {};
 
 	msg = sprdwl_cmd_getbuf(priv, 0, SPRDWL_MODE_NONE,
 				SPRDWL_HEAD_RSP, WIFI_CMD_GET_INFO);
@@ -1528,7 +1536,8 @@ unsigned short sprdwl_rx_rsp_process(struct sprdwl_priv *priv, u8 *msg)
 	struct sprdwl_cmd *cmd = &g_sprdwl_cmd;
 	struct sprdwl_cmd_hdr *hdr;
 
-	if (unlikely(!cmd->init_ok)) {
+	/* Pair with the release in sprdwl_cmd_init(). */
+	if (unlikely(!smp_load_acquire(&cmd->init_ok))) {
 		pr_info("%s cmd coming too early, drop it\n", __func__);
 		return 0;
 	}

@@ -44,6 +44,9 @@ static int parse_bucket(struct sprdwl_vif *vif, struct nlattr *bucket_spec,
 
 	index = 0;
 	nla_for_each_nested(attr_bucket, bucket_spec, rem1) {
+		if (index >= config->num_buckets)
+			return -EINVAL;
+
 		ret =  nla_parse(bucket, SPRDWL_ATTR_GSCAN_MAX,
 				 nla_data(attr_bucket), nla_len(attr_bucket), NULL, 0);
 		if (ret) {
@@ -85,11 +88,11 @@ static int parse_bucket(struct sprdwl_vif *vif, struct nlattr *bucket_spec,
 		}
 
 		config->buckets[index].band =
-		nla_get_u32(bucket[SPRDWL_ATTR_GSCAN_BUCKET_BAND]);
+		nla_get_u8(bucket[SPRDWL_ATTR_GSCAN_BUCKET_BAND]);
 		config->buckets[index].period =
 		nla_get_u32(bucket[SPRDWL_ATTR_GSCAN_BUCKET_PERIOD]);
 		config->buckets[index].report_events =
-		nla_get_u32(bucket[SPRDWL_ATTR_GSCAN_BUCKET_REPORT_EVENTS]);
+		nla_get_u8(bucket[SPRDWL_ATTR_GSCAN_BUCKET_REPORT_EVENTS]);
 		config->buckets[index].num_channels =
 		nla_get_u32(bucket[SPRDWL_ATTR_GSCAN_BUCKET_NUM_CHANNEL_SPECS]);
 		config->buckets[index].max_period =
@@ -112,6 +115,9 @@ static int parse_bucket(struct sprdwl_vif *vif, struct nlattr *bucket_spec,
 		nla_for_each_nested(channel_attr,
 				    bucket[SPRDWL_ATTR_GSCAN_CHANNEL_SPEC],
 				    rem2) {
+			if (num >= config->buckets[index].num_channels)
+				return -EINVAL;
+
 			ret = nla_parse(channel, SPRDWL_ATTR_GSCAN_MAX,
 					nla_data(channel_attr),
 					nla_len(channel_attr), NULL, 0);
@@ -141,9 +147,12 @@ static int parse_bucket(struct sprdwl_vif *vif, struct nlattr *bucket_spec,
 			nla_get_u8(channel[SPRDWL_ATTR_GSCAN_CHANNEL_PASSIVE]);
 			num++;
 		}
+		if (rem2 || num != config->buckets[index].num_channels)
+			return -EINVAL;
+
 		index++;
 	}
-	return ret;
+	return !rem1 && index == config->num_buckets ? 0 : -EINVAL;
 }
 
 static int sprdwl_vendor_gscan_start(struct wiphy *wiphy,
@@ -173,9 +182,6 @@ static int sprdwl_vendor_gscan_start(struct wiphy *wiphy,
 		netdev_err(vif->ndev, "%s get req id error\n", __func__);
 		return -EINVAL;
 	}
-	vif->priv->gscan_req_id =
-	nla_get_u32(mattributes[SPRDWL_ATTR_GSCAN_REQUEST_ID]);
-
 	if (!mattributes[SPRDWL_ATTR_GSCAN_BASE_PERIOD]) {
 		netdev_err(vif->ndev, "%s get base period error\n", __func__);
 		return -EINVAL;
@@ -208,11 +214,11 @@ static int sprdwl_vendor_gscan_start(struct wiphy *wiphy,
 	scan_params.max_ap_per_scan =
 	nla_get_u32(mattributes[SPRDWL_ATTR_GSCAN_MAX_AP_PER_SCAN]);
 	scan_params.report_threshold_percent =
-	nla_get_u32(mattributes[SPRDWL_ATTR_GSCAN_THRESHOLD_PERCENT]);
+	nla_get_u8(mattributes[SPRDWL_ATTR_GSCAN_THRESHOLD_PERCENT]);
 	scan_params.report_threshold_num_scans =
-	nla_get_u32(mattributes[SPRDWL_ATTR_GSCAN_REPORT_NUM_SCANS]);
+	nla_get_u8(mattributes[SPRDWL_ATTR_GSCAN_REPORT_NUM_SCANS]);
 	config.num_buckets =
-	nla_get_u32(mattributes[SPRDWL_ATTR_GSCAN_NUM_BUCKETS]);
+	nla_get_u8(mattributes[SPRDWL_ATTR_GSCAN_NUM_BUCKETS]);
 	netdev_info(vif->ndev, "%s base_period:%d; max_ap_per_scan:%d; "
 		    "report_threshold_percent :%d; threshold_num_scans:%d "
 		    "num_buckets:%d\n", __func__, config.base_period,
@@ -220,13 +226,17 @@ static int sprdwl_vendor_gscan_start(struct wiphy *wiphy,
 		    scan_params.report_threshold_percent,
 		    scan_params.report_threshold_num_scans, config.num_buckets);
 
+	ret = parse_bucket(vif, mattributes[SPRDWL_ATTR_GSCAN_BUCKET_SPEC], &config);
+	if (ret)
+		return ret;
+
+	vif->priv->gscan_req_id =
+		nla_get_u32(mattributes[SPRDWL_ATTR_GSCAN_REQUEST_ID]);
 	vif->priv->gscan_buckets_num = config.num_buckets;
 	for (index = 0; index < MAX_BUCKETS; index++) {
 		vif->priv->gscan_res[index].num_results = 0;
 		vif->priv->gscan_res[index].scan_id = index + 1;
 	}
-	parse_bucket(vif, mattributes[SPRDWL_ATTR_GSCAN_BUCKET_SPEC], &config);
-
 	slen = sizeof(struct sprdwl_cmd_gscan_set_config);
 	ret = sprdwl_set_gscan_config(vif->priv, vif->mode, (void *)(&config),
 				      slen, (u8 *)(&rsp), &rlen);
@@ -259,9 +269,9 @@ static int sprdwl_vendor_gscan_stop(struct wiphy *wiphy,
 				    const void *data, int len)
 {
 	int ret, enable = SPRDWL_GSCAN_STOP;
-	u16 rlen;
 	struct sprdwl_cmd_gscan_rsp_header rsp;
 	struct sprdwl_vif *vif = netdev_priv(wdev->netdev);
+	u16 rlen = sizeof(rsp);
 
 	if (!vif)
 		return -EINVAL;
@@ -279,18 +289,12 @@ static int sprdwl_vendor_set_country(struct wiphy *wiphy,
 				     struct wireless_dev *wdev,
 				     const void *data, int len)
 {
-	struct nlattr *country_attr;
-	char *country;
+	const struct nlattr *country_attr = data;
+	char country[SPRDWL_COUNTRY_CODE_LEN + 1];
 
-	if (!data) {
-		wiphy_err(wiphy, "%s data is NULL!\n", __func__);
-		return -EINVAL;
-	}
-
-	country_attr = (struct nlattr *)data;
-	country = (char *)nla_data(country_attr);
-
-	if (!country || strlen(country) != SPRDWL_COUNTRY_CODE_LEN) {
+	if (!country_attr || !nla_ok(country_attr, len) ||
+	    nla_strscpy(country, country_attr, sizeof(country)) !=
+	    SPRDWL_COUNTRY_CODE_LEN || !country[0] || !country[1]) {
 		wiphy_err(wiphy, "%s invalid country code!\n", __func__);
 		return -EINVAL;
 	}
@@ -897,32 +901,15 @@ static int sprdwl_vendor_get_cached_gscan_results(struct wiphy *wiphy,
 						  struct wireless_dev *wdev,
 					   const void *data, int len)
 {
-	int ret = 0, i, j, rlen, payload, request_id = 0, moredata = 0;
-	int rem_len, type, flush = 0, max_param = 0, n, buckets_scanned = 1;
+	int ret, i, j, rlen, payload, request_id = 0, moredata = 0;
+	int rem_len, n, buckets_scanned = 1;
 	struct sprdwl_vif *vif = netdev_priv(wdev->netdev);
 	struct sk_buff *reply;
 	struct nlattr *pos, *scan_res, *cached_list, *res_list;
 
 	nla_for_each_attr(pos, (void *)data, len, rem_len) {
-		type = nla_type(pos);
-		switch (type) {
-		case SPRDWL_ATTR_GSCAN_REQUEST_ID:
+		if (nla_type(pos) == SPRDWL_ATTR_GSCAN_REQUEST_ID)
 			request_id = nla_get_u32(pos);
-		break;
-		case SPRDWL_ATTR_GSCAN_PARAM_FLUSH:
-			flush = nla_get_u32(pos);
-		break;
-		case SPRDWL_ATTR_GSCAN_CACHED_PARAM_MAX:
-			max_param = nla_get_u32(pos);
-		break;
-		default:
-			netdev_err(vif->ndev, "nla gscan result 0x%x not support\n",
-				   type);
-			ret = -EINVAL;
-		break;
-		}
-		if (ret < 0)
-			break;
 	}
 
 	rlen = vif->priv->gscan_buckets_num
@@ -932,23 +919,21 @@ static int sprdwl_vendor_get_cached_gscan_results(struct wiphy *wiphy,
 	if (!reply)
 		return -ENOMEM;
 	for (i = 0; i < vif->priv->gscan_buckets_num; i++) {
-		if (!(vif->priv->gscan_res + i)->num_results)
+		struct sprdwl_gscan_cached_results *bucket = &vif->priv->gscan_res[i];
+
+		if (!bucket->num_results)
 			continue;
 
-		for (j = 0; j <= (vif->priv->gscan_res + i)->num_results; j++) {
-			if (time_after(jiffies - VENDOR_SCAN_RESULT_EXPIRE,
-				       (unsigned long)
-				       (vif->priv->gscan_res + i)->results[j].ts)) {
-				memcpy((void *)
-				(&(vif->priv->gscan_res + i)->results[j]),
-				(void *)
-				(&(vif->priv->gscan_res + i)->results[j + 1]),
-				sizeof(struct sprdwl_gscan_result)
-				* ((vif->priv->gscan_res + i)->num_results
-				- j - 1));
-				(vif->priv->gscan_res + i)->num_results--;
-				j = 0;
+		j = 0;
+		while (j < bucket->num_results) {
+			if (!time_after(jiffies - VENDOR_SCAN_RESULT_EXPIRE,
+					(unsigned long)bucket->results[j].ts)) {
+				j++;
+				continue;
 			}
+			bucket->num_results--;
+			memmove(&bucket->results[j], &bucket->results[j + 1],
+				(bucket->num_results - j) * sizeof(bucket->results[j]));
 		}
 
 		if (nla_put_u32(reply, GSCAN_RESULTS_REQUEST_ID,
@@ -978,6 +963,9 @@ static int sprdwl_vendor_get_cached_gscan_results(struct wiphy *wiphy,
 			break;
 
 		cached_list = nla_nest_start(reply, GSCAN_CACHED_RESULTS_LIST);
+		if (!cached_list)
+			goto out_put_fail;
+
 		for (n = 0; n < vif->priv->gscan_buckets_num; n++) {
 			res_list = nla_nest_start(reply, n);
 
@@ -1589,178 +1577,306 @@ static int sprdwl_vendor_set_sar_limits(struct wiphy *wiphy,
 	return ret;
 }
 
-const struct wiphy_vendor_command sprdwl_vendor_cmd[] = {
+static const struct nla_policy sprdwl_no_attrs[1];
+
+static const struct nla_policy sprdwl_country_policy[] = {
+	/* The Android HAL has used both attribute IDs for the country code. */
+	[4] = { .type = NLA_STRING, .len = SPRDWL_COUNTRY_CODE_LEN },
+	[5] = { .type = NLA_STRING, .len = SPRDWL_COUNTRY_CODE_LEN },
+};
+
+static const struct nla_policy sprdwl_ll_stats_get_policy[] = {
+	[1] = { .type = NLA_U32 }, /* Request ID */
+	[2] = { .type = NLA_U32 }, /* Statistics mask */
+};
+
+static const struct nla_policy sprdwl_ll_stats_clear_policy[] = {
+	[SPRDWL_ATTR_LL_STATS_CLR_CONFIG_REQ_MASK] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_LL_STATS_CLR_CONFIG_STOP_REQ] = { .type = NLA_U8 },
+};
+
+static const struct nla_policy sprdwl_gscan_request_policy[] = {
+	[SPRDWL_ATTR_GSCAN_REQUEST_ID] = { .type = NLA_U32 },
+};
+
+static const struct nla_policy sprdwl_gscan_get_channels_policy[] = {
+	[SPRDWL_ATTR_GSCAN_REQUEST_ID] = { .type = NLA_U32 },
+	[SPRDWL_VENDOR_ATTR_WIFI_BAND] = { .type = NLA_U32 },
+	[SPRDWL_VENDOR_ATTR_MAX_CHANNELS] = { .type = NLA_U32 },
+};
+
+static const struct nla_policy sprdwl_gscan_channel_policy[] = {
+	[SPRDWL_ATTR_GSCAN_CHANNEL] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_GSCAN_CHANNEL_DWELL_TIME] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_GSCAN_CHANNEL_PASSIVE] = { .type = NLA_U8 },
+	[SPRDWL_ATTR_GSCAN_CHANNEL_CLASS] = { .type = NLA_U8 },
+};
+
+static const struct nla_policy sprdwl_gscan_bucket_policy[] = {
+	[SPRDWL_ATTR_GSCAN_BUCKET_INDEX] = { .type = NLA_U8 },
+	[SPRDWL_ATTR_GSCAN_BUCKET_BAND] = { .type = NLA_U8 },
+	[SPRDWL_ATTR_GSCAN_BUCKET_PERIOD] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_GSCAN_BUCKET_REPORT_EVENTS] = { .type = NLA_U8 },
+	[SPRDWL_ATTR_GSCAN_BUCKET_NUM_CHANNEL_SPECS] =
+		NLA_POLICY_MAX(NLA_U32, MAX_CHANNELS),
+	[SPRDWL_ATTR_GSCAN_CHANNEL_SPEC] =
+		NLA_POLICY_NESTED_ARRAY(sprdwl_gscan_channel_policy),
+	[SPRDWL_ATTR_GSCAN_BUCKET_MAX_PERIOD] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_GSCAN_BUCKET_BASE] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_GSCAN_BUCKET_STEP_COUNT] = { .type = NLA_U32 },
+};
+
+static const struct nla_policy sprdwl_gscan_start_policy[] = {
+	[SPRDWL_ATTR_GSCAN_REQUEST_ID] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_GSCAN_BASE_PERIOD] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_GSCAN_MAX_AP_PER_SCAN] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_GSCAN_THRESHOLD_PERCENT] = { .type = NLA_U8 },
+	[SPRDWL_ATTR_GSCAN_NUM_BUCKETS] = NLA_POLICY_MAX(NLA_U8, MAX_BUCKETS),
+	[SPRDWL_ATTR_GSCAN_BUCKET_SPEC] =
+		NLA_POLICY_NESTED_ARRAY(sprdwl_gscan_bucket_policy),
+	[SPRDWL_ATTR_GSCAN_REPORT_NUM_SCANS] = { .type = NLA_U8 },
+	[SPRDWL_ATTR_GSCAN_CONFIGURATION_FLAGS] = { .type = NLA_U32 },
+};
+
+static const struct nla_policy sprdwl_gscan_cached_policy[] = {
+	[SPRDWL_ATTR_GSCAN_REQUEST_ID] = { .type = NLA_U32 },
+	[SPRDWL_ATTR_GSCAN_PARAM_FLUSH] = { .type = NLA_U8 },
+	[SPRDWL_ATTR_GSCAN_CACHED_PARAM_MAX] = { .type = NLA_U32 },
+};
+
+static const struct nla_policy sprdwl_logger_query_policy[] = {
+	[1] = { .type = NLA_U32 },
+};
+
+static const struct nla_policy sprdwl_wake_stats_policy[] = {
+	[3] = { .type = NLA_U32 }, /* Command/event wake array size */
+	[6] = { .type = NLA_U32 }, /* Local wake array size */
+};
+
+static const struct nla_policy sprdwl_nd_offload_policy[] = {
+	[1] = { .type = NLA_U8 }, /* Enable */
+};
+
+static const struct nla_policy sprdwl_mac_oui_policy[] = {
+	[1] = NLA_POLICY_EXACT_LEN(3),
+};
+
+static const struct nla_policy sprdwl_start_logging_policy[] = {
+	[1] = { .type = NLA_U32 }, /* Ring ID */
+	[2] = { .type = NLA_U32 }, /* Verbose level */
+	[3] = { .type = NLA_U32 }, /* Flags */
+};
+
+static const struct nla_policy sprdwl_driver_info_policy[] = {
+	[SPRDWL_VENDOR_ATTR_WIFI_INFO_DRIVER_VERSION] = { .type = NLA_U32 },
+	[SPRDWL_VENDOR_ATTR_WIFI_INFO_FIRMWARE_VERSION] = { .type = NLA_U32 },
+};
+
+static const struct nla_policy sprdwl_sar_spec_policy[] = {
+	[WLAN_ATTR_SAR_LIMITS_SPEC_BAND] = { .type = NLA_U32 },
+	[WLAN_ATTR_SAR_LIMITS_SPEC_CHAIN] = { .type = NLA_U32 },
+	[WLAN_ATTR_SAR_LIMITS_SPEC_MODULATION] = { .type = NLA_U32 },
+	[WLAN_ATTR_SAR_LIMITS_SPEC_POWER_LIMIT] = { .type = NLA_U32 },
+};
+
+static const struct nla_policy sprdwl_sar_policy[] = {
+	[WLAN_ATTR_SAR_LIMITS_SAR_ENABLE] = { .type = NLA_U32 },
+	[WLAN_ATTR_SAR_LIMITS_NUM_SPECS] = { .type = NLA_U32 },
+	[WLAN_ATTR_SAR_LIMITS_SPEC] = NLA_POLICY_NESTED_ARRAY(sprdwl_sar_spec_policy),
+};
+
+#define SPRDWL_VENDOR_FLAGS (WIPHY_VENDOR_CMD_NEED_WDEV | \
+			     WIPHY_VENDOR_CMD_NEED_NETDEV | \
+			     WIPHY_VENDOR_CMD_ALLOW_UNMARKED_NESTED)
+
+static const struct wiphy_vendor_command sprdwl_vendor_cmd[] = {
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
-			.subcmd = SPRDWL_VENDOR_SET_COUNTRY_CODE
+			.subcmd = SPRDWL_VENDOR_SET_COUNTRY_CODE,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
-		.doit = sprdwl_vendor_set_country
+		.flags = SPRDWL_VENDOR_FLAGS,
+		.doit = sprdwl_vendor_set_country,
+		.policy = sprdwl_country_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_country_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
-			.subcmd = SPRDWL_VENDOR_SET_LLSTAT
+			.subcmd = SPRDWL_VENDOR_SET_LLSTAT,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			WIPHY_VENDOR_CMD_NEED_NETDEV,
-		.doit = sprdwl_vendor_set_llstat_handler
+		.flags = SPRDWL_VENDOR_FLAGS,
+		.doit = sprdwl_vendor_set_llstat_handler,
+		.policy = sprdwl_ll_stats_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_ll_stats_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
-			.subcmd = SPRDWL_VENDOR_GET_LLSTAT
+			.subcmd = SPRDWL_VENDOR_GET_LLSTAT,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			WIPHY_VENDOR_CMD_NEED_NETDEV,
-		.doit = sprdwl_vendor_get_llstat_handler
+		.flags = SPRDWL_VENDOR_FLAGS,
+		.doit = sprdwl_vendor_get_llstat_handler,
+		.policy = sprdwl_ll_stats_get_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_ll_stats_get_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
-			.subcmd = SPRDWL_VENDOR_CLR_LLSTAT
+			.subcmd = SPRDWL_VENDOR_CLR_LLSTAT,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			WIPHY_VENDOR_CMD_NEED_NETDEV,
-		.doit = sprdwl_vendor_clr_llstat_handler
+		.flags = SPRDWL_VENDOR_FLAGS,
+		.doit = sprdwl_vendor_clr_llstat_handler,
+		.policy = sprdwl_ll_stats_clear_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_ll_stats_clear_policy) - 1,
 	},
 	{
-	    {
-		.vendor_id = OUI_SPREAD,
-		.subcmd = SPRDWL_VENDOE_GSCAN_GET_CAPABILITIES,
-	    },
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.info = {
+			.vendor_id = OUI_SPREAD,
+			.subcmd = SPRDWL_VENDOE_GSCAN_GET_CAPABILITIES,
+		},
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_get_gscan_capabilities,
+		.policy = sprdwl_gscan_request_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_gscan_request_policy) - 1,
 	},
 	{
-	    {
-		.vendor_id = OUI_SPREAD,
-		.subcmd = SPRDWL_VENDOR_GSCAN_GET_CHANNEL,
-	    },
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.info = {
+			.vendor_id = OUI_SPREAD,
+			.subcmd = SPRDWL_VENDOR_GSCAN_GET_CHANNEL,
+		},
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_get_channel_list,
+		.policy = sprdwl_gscan_get_channels_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_gscan_get_channels_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_GSCAN_START,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_gscan_start,
+		.policy = sprdwl_gscan_start_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_gscan_start_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_GSCAN_STOP,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_gscan_stop,
+		.policy = sprdwl_gscan_request_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_gscan_request_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_GSCAN_GET_CACHED_RESULTS,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_get_cached_gscan_results,
+		.policy = sprdwl_gscan_cached_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_gscan_cached_policy) - 1,
 	},
-
-			{
-		{
+	{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_GET_LOGGER_FEATURE_SET,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_get_logger_feature,
+		.policy = sprdwl_logger_query_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_logger_query_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_GET_WAKE_REASON_STATS,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_get_wake_state,
+		.policy = sprdwl_wake_stats_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_wake_stats_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_GET_FEATURE,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_get_feature,
+		.policy = sprdwl_no_attrs,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_ENABLE_ND_OFFLOAD,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_enable_nd_offload,
+		.policy = sprdwl_nd_offload_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_nd_offload_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_SET_MAC_OUI,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_set_mac_oui,
+		.policy = sprdwl_mac_oui_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_mac_oui_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_START_LOGGING,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_start_logging,
+		.policy = sprdwl_start_logging_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_start_logging_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_GET_WIFI_INFO,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_get_driver_info,
+		.policy = sprdwl_driver_info_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_driver_info_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_GET_RING_DATA,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_get_ring_data,
+		.policy = sprdwl_logger_query_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_logger_query_policy) - 1,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_WIFI_LOGGER_MEMORY_DUMP,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_memory_dump,
+		.policy = sprdwl_no_attrs,
 	},
 	{
-		{
+		.info = {
 			.vendor_id = OUI_SPREAD,
 			.subcmd = SPRDWL_VENDOR_SUBCMD_SET_SAR_LIMITS,
 		},
-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
-			 WIPHY_VENDOR_CMD_NEED_NETDEV,
+		.flags = SPRDWL_VENDOR_FLAGS,
 		.doit = sprdwl_vendor_set_sar_limits,
+		.policy = sprdwl_sar_policy,
+		.maxattr = ARRAY_SIZE(sprdwl_sar_policy) - 1,
 	},
 };
 
@@ -1821,21 +1937,16 @@ static const struct nl80211_vendor_cmd_info sprdwl_vendor_events[] = {
 
 int sprdwl_vendor_init(struct wiphy *wiphy)
 {
-	int buf_size;
-
 	struct sprdwl_priv *priv = wiphy_priv(wiphy);
+
+	priv->gscan_res = kcalloc(MAX_BUCKETS, sizeof(*priv->gscan_res), GFP_KERNEL);
+	if (!priv->gscan_res)
+		return -ENOMEM;
+
 	wiphy->vendor_commands = sprdwl_vendor_cmd;
 	wiphy->n_vendor_commands = ARRAY_SIZE(sprdwl_vendor_cmd);
 	wiphy->vendor_events = sprdwl_vendor_events;
 	wiphy->n_vendor_events = ARRAY_SIZE(sprdwl_vendor_events);
-	buf_size = MAX_BUCKETS * sizeof(struct sprdwl_gscan_cached_results);
-
-	priv->gscan_res = kmalloc(buf_size, GFP_KERNEL);
-
-	if (!priv->gscan_res)
-		return -ENOMEM;
-
-	memset(priv->gscan_res, 0, sizeof(buf_size));
 	return 0;
 }
 
@@ -1845,6 +1956,9 @@ int sprdwl_vendor_deinit(struct wiphy *wiphy)
 
 	wiphy->vendor_commands = NULL;
 	wiphy->n_vendor_commands = 0;
+	wiphy->vendor_events = NULL;
+	wiphy->n_vendor_events = 0;
 	kfree(priv->gscan_res);
+	priv->gscan_res = NULL;
 	return 0;
 }

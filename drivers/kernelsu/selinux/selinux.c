@@ -231,20 +231,12 @@ static inline bool is_sid_match_tsec(const struct cred_security_struct *tsec, u3
  */
 static inline bool is_sid_match(const struct cred *cred, u32 cached_sid, const char *fallback_context)
 {
-    if (!cred) {
-        return false;
-    }
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
-    const struct task_security_struct *tsec;
-#else
-    const struct cred_security_struct *tsec;
-#endif
-    tsec = selinux_cred(cred);
-    if (!tsec) {
+    /* Android domains are available only after the SELinux policy is loaded. */
+    if (!cred || !cred->security || !selinux_initialized()) {
         return false;
     }
 
-    return is_sid_match_tsec(tsec, cached_sid, fallback_context);
+    return is_sid_match_tsec(selinux_cred(cred), cached_sid, fallback_context);
 }
 
 bool is_task_ksu_domain(const struct cred *cred)

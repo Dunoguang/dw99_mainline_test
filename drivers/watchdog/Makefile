@@ -5,6 +5,7 @@
 
 # The WatchDog Timer Driver Core.
 obj-$(CONFIG_WATCHDOG_CORE)	+= watchdog.o
+obj-$(CONFIG_CRADLE_WATCHDOG)	+= cradle_watchdog.o
 
 watchdog-objs	+= watchdog_core.o watchdog_dev.o
 

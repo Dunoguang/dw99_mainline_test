@@ -351,6 +351,7 @@ struct mtp_instance {
 	struct mtp_dev *dev;
 	char mtp_ext_compat_id[16];
 	struct usb_os_desc mtp_os_desc;
+	struct config_group *os_desc_group;
 };
 
 /* temporary variable used between mtp_open() and mtp_gadget_bind() */
@@ -1548,6 +1549,13 @@ static int mtp_set_inst_name(struct usb_function_instance *fi, const char *name)
 	return 0;
 }
 
+static void mtp_free_os_desc_group(struct mtp_instance *fi_mtp)
+{
+	configfs_remove_default_groups(fi_mtp->os_desc_group);
+	configfs_remove_default_groups(&fi_mtp->func_inst.group);
+	kfree(fi_mtp->os_desc_group);
+}
+
 static void mtp_free_inst(struct usb_function_instance *fi)
 {
 	struct mtp_instance *fi_mtp;
@@ -1555,44 +1563,52 @@ static void mtp_free_inst(struct usb_function_instance *fi)
 	fi_mtp = to_fi_mtp(fi);
 	kfree(fi_mtp->name);
 	mtp_cleanup();
-	configfs_remove_default_groups(&fi_mtp->mtp_os_desc.group);
+	mtp_free_os_desc_group(fi_mtp);
 	kfree(fi_mtp);
 }
 
 struct usb_function_instance *alloc_inst_mtp_ptp(bool mtp_config)
 {
 	struct mtp_instance *fi_mtp;
-	int ret = 0;
+	struct config_group *os_desc_group;
 	struct usb_os_desc *descs[1];
-	char *names[1];
+	char *names[] = { "MTP" };
+	int ret;
 
 	fi_mtp = kzalloc(sizeof(*fi_mtp), GFP_KERNEL);
 	if (!fi_mtp)
 		return ERR_PTR(-ENOMEM);
 	fi_mtp->func_inst.set_inst_name = mtp_set_inst_name;
 	fi_mtp->func_inst.free_func_inst = mtp_free_inst;
+	config_group_init_type_name(&fi_mtp->func_inst.group, "", &mtp_func_type);
 
 	fi_mtp->mtp_os_desc.ext_compat_id = fi_mtp->mtp_ext_compat_id;
 	INIT_LIST_HEAD(&fi_mtp->mtp_os_desc.ext_prop);
 	descs[0] = &fi_mtp->mtp_os_desc;
-	names[0] = "MTP";
-	usb_os_desc_prepare_interf_dir(&fi_mtp->func_inst.group, 1,
-					descs, names, THIS_MODULE);
+	os_desc_group = usb_os_desc_prepare_interf_dir(&fi_mtp->func_inst.group,
+						      ARRAY_SIZE(descs), descs,
+						      names, THIS_MODULE);
+	if (IS_ERR(os_desc_group)) {
+		ret = PTR_ERR(os_desc_group);
+		goto free_instance;
+	}
+	fi_mtp->os_desc_group = os_desc_group;
 
 	if (mtp_config) {
 		ret = mtp_setup_configfs(fi_mtp);
-		if (ret) {
-			kfree(fi_mtp);
-			pr_err("Error setting MTP\n");
-			return ERR_PTR(ret);
-		}
-	} else
+		if (ret)
+			goto free_os_desc;
+	} else {
 		fi_mtp->dev = _mtp_dev;
+	}
 
-	config_group_init_type_name(&fi_mtp->func_inst.group,
-					"", &mtp_func_type);
+	return &fi_mtp->func_inst;
 
-	return  &fi_mtp->func_inst;
+free_os_desc:
+	mtp_free_os_desc_group(fi_mtp);
+free_instance:
+	kfree(fi_mtp);
+	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(alloc_inst_mtp_ptp);
 

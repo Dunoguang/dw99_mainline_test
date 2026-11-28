@@ -30,6 +30,16 @@ menuconfig WATCHDOG
 
 if WATCHDOG
 
+config CRADLE_WATCHDOG
+	bool "Cradle test watchdog"
+	help
+	  Create /dev/cradle for an early userspace boot test. Writing "arm"
+	  starts a 30-second deadline. Writing "pet" before the deadline
+	  renews it. Both commands require a trailing newline. The kernel
+	  panics if the deadline expires.
+
+	  If unsure, say N.
+
 config WATCHDOG_CORE
 	tristate "WatchDog Timer Driver Core"
 	help

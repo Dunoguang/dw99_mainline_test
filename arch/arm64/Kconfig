@@ -2629,10 +2629,17 @@ source "arch/arm64/kvm/Kconfig"
 source "kernel/livepatch/Kconfig"
 
 config USB_MUSB_EARLYCON
-bool "Early console on the MUSB bulk IN endpoint (bootloader set up)"
-default n
-help
-  Send all early printk output directly to the MUSB USB controller
-  register window.  The endpoint must already be configured by the
-  bootloader; this only writes the FIFO and arms TXPKTRDY.  Needs
-  MUSB_EARLYCON_VA mapped by the pi code.
+	bool "Early USB console on the SharkLE MUSB bulk IN endpoint"
+	depends on OF_FLATTREE
+	help
+	  Use the configured SharkLE USB connection for early printk output.
+	  The kernel restores the bus clock and takes over the inherited
+	  bulk IN endpoint in PIO mode until the native USB PHY driver probes.
+
+config USB_MUSB_U2S
+	bool "Userspace access to the inherited SharkLE USB connection"
+	depends on USB_MUSB_EARLYCON
+	help
+	  Expose the bootloader's USB bulk endpoints as the root-only
+	  /dev/u2s device for the VP19 development initramfs. The device
+	  goes away when the native USB PHY driver takes over.

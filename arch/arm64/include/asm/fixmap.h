@@ -73,6 +73,10 @@ enum fixed_addresses {
 	FIX_ENTRY_TRAMP_TEXT1,
 #define TRAMP_VALIAS		(__fix_to_virt(FIX_ENTRY_TRAMP_TEXT1))
 #endif /* CONFIG_UNMAP_KERNEL_AT_EL0 */
+#ifdef CONFIG_USB_MUSB_EARLYCON
+	FIX_MUSB_EARLYCON,
+	FIX_MUSB_EARLYCON_AHB,
+#endif
 	__end_of_permanent_fixed_addresses,
 
 	/*

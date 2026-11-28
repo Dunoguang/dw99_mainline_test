@@ -4,3 +4,4 @@ out_dw99/
 *.ko
 *.mod
 *.mod.c
+/boot.img

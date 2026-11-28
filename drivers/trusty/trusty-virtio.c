@@ -52,7 +52,6 @@ struct trusty_ctx {
 
 struct trusty_vring {
 	void			*vaddr;
-	phys_addr_t		paddr;
 	size_t			size;
 	uint			align;
 	uint			elem_num;
@@ -305,7 +304,6 @@ static struct virtqueue *_find_vq(struct virtio_device *vdev,
 	struct trusty_vring *tvr;
 	struct trusty_vdev *tvdev = vdev_to_tvdev(vdev);
 	phys_addr_t pa;
-	u32 high_4bytes;
 
 	if (!name)
 		return ERR_PTR(-EINVAL);
@@ -326,19 +324,12 @@ static struct virtqueue *_find_vq(struct virtio_device *vdev,
 	}
 
 	pa = virt_to_phys(tvr->vaddr);
-	/* save vring address to shared structure */
-	tvr->vr_descr->da = (u32)pa;
-#ifdef CONFIG_PHYS_ADDR_T_64BIT
-	high_4bytes = (u32)(pa >> 32);
-#else
-	high_4bytes = 0;
-#endif
-	/* da field is only 32 bit wide. Use previously unused 'reserved' field
-	 * to store top 32 bits of 64-bit address
-	 */
+	/* Trusty stores the upper address bits in the former reserved field. */
+	tvr->vr_descr->da = lower_32_bits(pa);
+	tvr->vr_descr->pa = upper_32_bits(pa);
 
-	dev_info(&vdev->dev, "vring%d: va(pa)  %p(%llx) qsz %d notifyid %d\n",
-		 id, tvr->vaddr, (u64)tvr->paddr, tvr->elem_num, tvr->notifyid);
+	dev_info(&vdev->dev, "vring%d: pa %pa qsz %u notifyid %u\n",
+		 id, &pa, tvr->elem_num, tvr->notifyid);
 
 	tvr->vq = vring_new_virtqueue(id, tvr->elem_num, tvr->align,
 				      vdev, true, false, tvr->vaddr,

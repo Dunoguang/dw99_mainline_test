@@ -777,6 +777,9 @@ static void sprd_pinctrl_shutdown(struct platform_device *pdev)
 	struct pinctrl *pinctl = devm_pinctrl_get(&pdev->dev);
 	struct pinctrl_state *state;
 
+	if (IS_ERR(pinctl))
+		return;
+
 	state = pinctrl_lookup_state(pinctl, "pins-shutdown");
 	if (!IS_ERR(state))
 		pinctrl_select_state(pinctl, state);

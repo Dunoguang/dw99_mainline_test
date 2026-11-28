@@ -65,7 +65,6 @@
  * task_struct->thread_info.flags => storing flag 'TIF_' which is an unsigned long primitive :D
  * inode->i_mapping->flags => An 'unsigned long' primitive storing flag 'AS_FLAGS_', bit 1 to 31 is not usable since 6.12
  * nd->state => storing flag 'ND_STATE_'
- * nd->flags => storing flag 'ND_FLAGS_'
  * statx request_mark => storing flag 'STATX_'
  */
 
@@ -83,7 +82,6 @@
 
 #define ND_STATE_LOOKUP_LAST 32
 #define ND_STATE_OPEN_LAST 64
-#define ND_FLAGS_LOOKUP_LAST 0x2000000
 
 #define STATX_SUS_KSTAT 0x10000000U
 #define STATX_SUS_KSTAT_FUSE 0x20000000U

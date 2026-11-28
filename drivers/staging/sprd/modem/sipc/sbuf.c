@@ -410,6 +410,8 @@ int sbuf_create(u8 dst, u8 channel, u32 bufnum, u32 txbufsize, u32 rxbufsize)
 	sbuf->dst = dst;
 	sbuf->channel = channel;
 	sbuf->ringnr = bufnum;
+	sbuf->txbuf_size = txbufsize;
+	sbuf->rxbuf_size = rxbufsize;
 
 	/* allocate smem */
 	hsize = sizeof(struct sbuf_smem_header) +
@@ -472,7 +474,7 @@ int sbuf_create(u8 dst, u8 channel, u32 bufnum, u32 txbufsize, u32 rxbufsize)
 
 		ring = &sbuf->rings[i];
 		ring->header = ringhd;
-		ring->txbuf_virt = sbuf->smem_virt + hsize +
+		ring->txbuf_virt = (void __force __iomem *)sbuf->smem_virt + hsize +
 				(txbufsize + rxbufsize) * i;
 		ring->rxbuf_virt = ring->txbuf_virt + txbufsize;
 		init_waitqueue_head(&ring->txwait);
@@ -599,6 +601,58 @@ void sbuf_destroy(u8 dst, u8 channel)
 }
 EXPORT_SYMBOL(sbuf_destroy);
 
+/*
+ * The shared DDR ring is mapped as Device memory on arm64. Generic memcpy
+ * and usercopy may issue unaligned I/O accesses even with an aligned start.
+ * Use I/O copies for the ring and stage userspace transfers through RAM.
+ */
+static int sbuf_copy_to_ring(void __iomem *dst, union sbuf_buf src, u32 len)
+{
+	u8 bounce[256];
+
+	if ((uintptr_t)src.buf > TASK_SIZE) {
+		memcpy_toio(dst, src.buf, len);
+		return 0;
+	}
+
+	while (len) {
+		u32 chunk = min_t(u32, len, sizeof(bounce));
+
+		if (copy_from_user(bounce, src.ubuf, chunk))
+			return -EFAULT;
+		memcpy_toio(dst, bounce, chunk);
+		dst += chunk;
+		src.ubuf += chunk;
+		len -= chunk;
+	}
+
+	return 0;
+}
+
+static int sbuf_copy_from_ring(union sbuf_buf dst, const void __iomem *src,
+			       u32 len)
+{
+	u8 bounce[256];
+
+	if ((uintptr_t)dst.buf > TASK_SIZE) {
+		memcpy_fromio(dst.buf, src, len);
+		return 0;
+	}
+
+	while (len) {
+		u32 chunk = min_t(u32, len, sizeof(bounce));
+
+		memcpy_fromio(bounce, src, chunk);
+		if (copy_to_user(dst.ubuf, bounce, chunk))
+			return -EFAULT;
+		dst.ubuf += chunk;
+		src += chunk;
+		len -= chunk;
+	}
+
+	return 0;
+}
+
 int sbuf_write(u8 dst, u8 channel, u32 bufid,
 	       void *buf, u32 len, int timeout)
 {
@@ -606,8 +660,8 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 	struct sbuf_ring *ring = NULL;
 	VOLA_SBUF_RING *ringhd = NULL;
 	struct smsg mevt;
-	void *txpos;
-	int rval, left, tail, txsize;
+	u32 left, capacity;
+	int rval;
 	u8 ch_index;
 	union sbuf_buf u_buf;
 
@@ -618,9 +672,15 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 		return -EINVAL;
 	}
 
+	if (dst >= SIPC_ID_NR || len > INT_MAX)
+		return -EINVAL;
+
 	sbuf = sbufs[dst][ch_index];
 	if (!sbuf)
 		return -ENODEV;
+	capacity = sbuf->txbuf_size;
+	if (bufid >= sbuf->ringnr || !capacity)
+		return -EINVAL;
 	ring = &sbuf->rings[bufid];
 	ringhd = ring->header;
 	if (sbuf->state != SBUF_STATE_READY) {
@@ -659,8 +719,7 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 
 	if (timeout == 0) {
 		/* no wait */
-		if ((int)(ringhd->txbuf_wrptr - ringhd->txbuf_rdptr) >=
-				ringhd->txbuf_size) {
+		if (ringhd->txbuf_wrptr - ringhd->txbuf_rdptr == capacity) {
 			pr_info("sbuf %d-%d ring %d txbuf is full!\n",
 				dst, channel, bufid);
 			rval = -EBUSY;
@@ -669,8 +728,7 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 		/* wait forever */
 		rval = wait_event_interruptible(
 			ring->txwait,
-			(int)(ringhd->txbuf_wrptr - ringhd->txbuf_rdptr) <
-			ringhd->txbuf_size ||
+			ringhd->txbuf_wrptr - ringhd->txbuf_rdptr != capacity ||
 			sbuf->state == SBUF_STATE_IDLE);
 		if (rval < 0)
 			pr_debug("sbuf_write wait interrupted!\n");
@@ -683,8 +741,7 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 		/* wait timeout */
 		rval = wait_event_interruptible_timeout(
 			ring->txwait,
-			(int)(ringhd->txbuf_wrptr - ringhd->txbuf_rdptr) <
-			ringhd->txbuf_size ||
+			ringhd->txbuf_wrptr - ringhd->txbuf_rdptr != capacity ||
 			sbuf->state == SBUF_STATE_IDLE,
 			timeout);
 		if (rval < 0) {
@@ -700,57 +757,39 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 		}
 	}
 
-	while (left && (int)(ringhd->txbuf_wrptr - ringhd->txbuf_rdptr) <
-	       ringhd->txbuf_size && sbuf->state == SBUF_STATE_READY) {
-		/* calc txpos & txsize */
-		txpos = ring->txbuf_virt +
-			ringhd->txbuf_wrptr % ringhd->txbuf_size;
-		txsize = ringhd->txbuf_size -
-			(int)(ringhd->txbuf_wrptr - ringhd->txbuf_rdptr);
-		txsize = min(txsize, left);
+	while (left && sbuf->state == SBUF_STATE_READY) {
+		u32 wrptr = ringhd->txbuf_wrptr;
+		u32 used = wrptr - ringhd->txbuf_rdptr;
+		u32 offset, txsize, first;
+		int ret;
 
-		tail = txpos + txsize - (ring->txbuf_virt + ringhd->txbuf_size);
-		if (tail > 0) {
-			/* ring buffer is rounded */
-			if ((uintptr_t)u_buf.buf > TASK_SIZE) {
-				unalign_memcpy(txpos, u_buf.buf, txsize - tail);
-				unalign_memcpy(ring->txbuf_virt,
-					       u_buf.buf + txsize - tail, tail);
-			} else {
-				if (unalign_copy_from_user(
-					txpos,
-					u_buf.ubuf,
-					txsize - tail) ||
-				   unalign_copy_from_user(
-					ring->txbuf_virt,
-					u_buf.ubuf + txsize - tail,
-					tail)) {
-					pr_err("sbuf_write: failed to copy from user!\n");
-					rval = -EFAULT;
-					break;
-				}
-			}
-		} else {
-			if ((uintptr_t)u_buf.buf > TASK_SIZE) {
-				unalign_memcpy(txpos, u_buf.buf, txsize);
-			} else {
-				/* handle the user space address */
-				if (unalign_copy_from_user(
-						txpos,
-						u_buf.ubuf,
-						txsize)) {
-					pr_err("sbuf_write: failed to copy from user!\n");
-					rval = -EFAULT;
-					break;
-				}
-			}
+		if (used > capacity) {
+			pr_err_ratelimited("sbuf %u-%u ring %u invalid TX occupancy %u/%u\n",
+					   dst, channel, bufid, used, capacity);
+			rval = -EIO;
+			break;
+		}
+		if (used == capacity)
+			break;
+
+		offset = wrptr % capacity;
+		txsize = min(capacity - used, left);
+		first = min(txsize, capacity - offset);
+
+		ret = sbuf_copy_to_ring(ring->txbuf_virt + offset, u_buf, first);
+		if (!ret && first < txsize) {
+			union sbuf_buf rest = { .buf = u_buf.buf + first };
+
+			ret = sbuf_copy_to_ring(ring->txbuf_virt, rest, txsize - first);
+		}
+		if (ret) {
+			rval = ret;
+			break;
 		}
 
-		pr_debug("sbuf_write: channel=%d, txpos=%p, txsize=%d\n",
-			 channel, txpos, txsize);
-
-		/* update tx wrptr */
-		ringhd->txbuf_wrptr = ringhd->txbuf_wrptr + txsize;
+		/* Publish the bytes before advancing the shared write pointer. */
+		dma_wmb();
+		ringhd->txbuf_wrptr = wrptr + txsize;
 		/* tx ringbuf is empty, so need to notify peer side */
 		if (ringhd->txbuf_wrptr - ringhd->txbuf_rdptr == txsize) {
 			smsg_set(&mevt, channel,
@@ -788,8 +827,8 @@ int sbuf_read(u8 dst, u8 channel, u32 bufid,
 	struct sbuf_ring *ring = NULL;
 	VOLA_SBUF_RING *ringhd = NULL;
 	struct smsg mevt;
-	void *rxpos;
-	int rval, left, tail, rxsize;
+	u32 left, capacity;
+	int rval;
 	u8 ch_index;
 	union sbuf_buf u_buf;
 
@@ -799,9 +838,15 @@ int sbuf_read(u8 dst, u8 channel, u32 bufid,
 		pr_err("%s:channel %d invalid!\n", __func__, channel);
 		return -EINVAL;
 	}
+	if (dst >= SIPC_ID_NR || len > INT_MAX)
+		return -EINVAL;
+
 	sbuf = sbufs[dst][ch_index];
 	if (!sbuf)
 		return -ENODEV;
+	capacity = sbuf->rxbuf_size;
+	if (bufid >= sbuf->ringnr || !capacity)
+		return -EINVAL;
 	ring = &sbuf->rings[bufid];
 	ringhd = ring->header;
 
@@ -873,68 +918,44 @@ int sbuf_read(u8 dst, u8 channel, u32 bufid,
 		}
 	}
 
-	while (left &&
-	       (ringhd->rxbuf_wrptr != ringhd->rxbuf_rdptr) &&
-	       sbuf->state == SBUF_STATE_READY) {
-		/* calc rxpos & rxsize */
-		rxpos = ring->rxbuf_virt +
-			ringhd->rxbuf_rdptr % ringhd->rxbuf_size;
-		rxsize = (int)(ringhd->rxbuf_wrptr - ringhd->rxbuf_rdptr);
-		/* check overrun */
-		if (rxsize > ringhd->rxbuf_size)
-			pr_err("sbuf_read: bufid = %d, channel= %d rxsize=0x%x, rdptr=%d, wrptr=%d",
-			       bufid,
-			       channel,
-			       rxsize,
-			       ringhd->rxbuf_wrptr,
-			       ringhd->rxbuf_rdptr);
+	while (left && sbuf->state == SBUF_STATE_READY) {
+		u32 rdptr = ringhd->rxbuf_rdptr;
+		u32 used = ringhd->rxbuf_wrptr - rdptr;
+		u32 offset, rxsize, first;
+		int ret;
 
-		rxsize = min(rxsize, left);
+		if (used > capacity) {
+			pr_err_ratelimited("sbuf %u-%u ring %u invalid RX occupancy %u/%u\n",
+					   dst, channel, bufid, used, capacity);
+			rval = -EIO;
+			break;
+		}
+		if (!used)
+			break;
 
-		pr_debug("sbuf_read: channel=%d, buf=%p, rxpos=%p, rxsize=%d\n",
-			 channel, u_buf.buf, rxpos, rxsize);
+		offset = rdptr % capacity;
+		rxsize = min(used, left);
+		first = min(rxsize, capacity - offset);
 
-		tail = rxpos + rxsize - (ring->rxbuf_virt + ringhd->rxbuf_size);
+		/* Read the ring only after observing the peer's write pointer. */
+		dma_rmb();
+		ret = sbuf_copy_from_ring(u_buf, ring->rxbuf_virt + offset, first);
+		if (!ret && first < rxsize) {
+			union sbuf_buf rest = { .buf = u_buf.buf + first };
 
-		if (tail > 0) {
-			/* ring buffer is rounded */
-			if ((uintptr_t)u_buf.buf > TASK_SIZE) {
-				unalign_memcpy(u_buf.buf, rxpos, rxsize - tail);
-				unalign_memcpy(u_buf.buf + rxsize - tail,
-					       ring->rxbuf_virt, tail);
-			} else {
-				/* handle the user space address */
-				if (unalign_copy_to_user(u_buf.ubuf,
-							 rxpos,
-							 rxsize - tail) ||
-				    unalign_copy_to_user(u_buf.ubuf
-							 + rxsize - tail,
-							 ring->rxbuf_virt,
-							 tail)) {
-					pr_err("sbuf_read: failed to copy to user!\n");
-					rval = -EFAULT;
-					break;
-				}
-			}
-		} else {
-			if ((uintptr_t)u_buf.buf > TASK_SIZE) {
-				unalign_memcpy(u_buf.buf, rxpos, rxsize);
-			} else {
-				/* handle the user space address */
-				if (unalign_copy_to_user(u_buf.ubuf,
-							 rxpos, rxsize)) {
-					pr_err("sbuf_read: failed to copy to user!\n");
-					rval = -EFAULT;
-					break;
-				}
-			}
+			ret = sbuf_copy_from_ring(rest, ring->rxbuf_virt, rxsize - first);
+		}
+		if (ret) {
+			rval = ret;
+			break;
 		}
 
-		/* update rx rdptr */
-		ringhd->rxbuf_rdptr = ringhd->rxbuf_rdptr + rxsize;
+		/* Finish reading before allowing the peer to reuse the space. */
+		dma_mb();
+		ringhd->rxbuf_rdptr = rdptr + rxsize;
 		/* rx ringbuf is full ,so need to notify peer side */
 		if (ringhd->rxbuf_wrptr - ringhd->rxbuf_rdptr ==
-		    ringhd->rxbuf_size - rxsize) {
+		    capacity - rxsize) {
 			smsg_set(&mevt, channel,
 				 SMSG_TYPE_EVENT,
 				 SMSG_EVENT_SBUF_RDPTR,

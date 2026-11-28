@@ -53,8 +53,8 @@ struct sbuf_ring {
 	/* tx/rx buffer info */
 	volatile struct sbuf_ring_header	*header;
 
-	void			*txbuf_virt;
-	void			*rxbuf_virt;
+	void __iomem		*txbuf_virt;
+	void __iomem		*rxbuf_virt;
 
 	/* send/recv wait queue */
 	wait_queue_head_t	txwait;
@@ -98,6 +98,8 @@ struct sbuf_mgr {
 	u32			smem_pool_addr;
 	u32			mapped_smem_addr;
 	u32			ringnr;
+	u32			txbuf_size;
+	u32			rxbuf_size;
 	struct sbuf_ring	*rings;
 	struct task_struct	*thread;
 };

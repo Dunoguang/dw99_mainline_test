@@ -2587,13 +2587,13 @@ struct sprdwl_priv *sprdwl_core_create(struct sprdwl_intf *intf)
 	struct sprdwl_priv *priv;
 
 	sprdwl_check_intf_ops(intf->if_ops);
-	sprdwl_cmd_init();
 
 	wiphy = wiphy_new(&sprdwl_cfg80211_ops, sizeof(*priv));
 	if (!wiphy) {
 		pr_err("failed to allocate wiphy!\n");
 		return NULL;
 	}
+	sprdwl_cmd_init();
 	priv = wiphy_priv(wiphy);
 	priv->wiphy = wiphy;
 	g_sprdwl_priv = priv;

@@ -1053,16 +1053,21 @@ int sprdwl_core_init(struct device *dev, struct sprdwl_priv *priv)
 	int ret;
 
 	sprdwl_tcp_ack_init(priv);
-	sprdwl_get_fw_info(priv);
+	ret = sprdwl_get_fw_info(priv);
+	if (ret)
+		wiphy_warn(wiphy, "failed to query firmware info (%d)\n", ret);
+
 	sprdwl_setup_wiphy(wiphy, priv);
-	sprdwl_vendor_init(wiphy);
+	ret = sprdwl_vendor_init(wiphy);
+	if (ret)
+		goto err_tcp_ack;
+
 	set_wiphy_dev(wiphy, dev);
 	ret = wiphy_register(wiphy);
 	if (ret) {
-		wiphy_err(wiphy, "failed to regitster wiphy(%d)!\n", ret);
-		goto out;
+		wiphy_err(wiphy, "failed to register wiphy (%d)\n", ret);
+		goto err_vendor;
 	}
-	sprdwl_init_debugfs(priv);
 
 	rtnl_lock();
 	wdev = sprdwl_add_iface(priv, "wlan%d", NET_NAME_ENUM,
@@ -1070,10 +1075,11 @@ int sprdwl_core_init(struct device *dev, struct sprdwl_priv *priv)
 	rtnl_unlock();
 	if (IS_ERR(wdev)) {
 		wiphy_unregister(wiphy);
-		ret = -ENXIO;
-		goto out;
+		ret = PTR_ERR(wdev);
+		goto err_vendor;
 	}
 
+	sprdwl_init_debugfs(priv);
 	sprdwl_init_npi();
 	ret = register_inetaddr_notifier(&sprdwl_inetaddr_cb);
 	if (ret)
@@ -1095,7 +1101,12 @@ int sprdwl_core_init(struct device *dev, struct sprdwl_priv *priv)
 	}
 #endif
 
-out:
+	return ret;
+
+err_vendor:
+	sprdwl_vendor_deinit(wiphy);
+err_tcp_ack:
+	sprdwl_tcp_ack_deinit();
 	return ret;
 }
 
@@ -1109,8 +1120,8 @@ int sprdwl_core_deinit(struct sprdwl_priv *priv)
 		unregister_inet6addr_notifier(&sprdwl_inet6addr_cb);
 	sprdwl_deinit_npi();
 	sprdwl_del_all_ifaces(priv);
-	sprdwl_vendor_deinit(priv->wiphy);
 	wiphy_unregister(priv->wiphy);
+	sprdwl_vendor_deinit(priv->wiphy);
 	sprdwl_cmd_wake_upall();
 	sprdwl_tcp_ack_deinit();
 
