@@ -659,9 +659,8 @@ static void headset_button_irq_threshold(int enable)
 		headset_reg_clr_bits(ANA_HDT0, BIT(HEDET_BDET_EN));
 }
 
-static void headset_irq_button_enable(int enable, unsigned int irq)
+static void headset_irq_button_enable(bool enable, unsigned int irq)
 {
-	static int current_irq_state = 1;
 	struct sprd_headset *hdst = sprd_hdst;
 
 	if (!hdst) {
@@ -670,24 +669,18 @@ static void headset_irq_button_enable(int enable, unsigned int irq)
 	}
 
 	mutex_lock(&hdst->irq_btn_lock);
-	if (enable == 1) {
-		if (current_irq_state == 0) {
+	if (hdst->irq_btn_enabled != enable) {
+		if (enable)
 			enable_irq(irq);
-			current_irq_state = 1;
-		}
-	} else {
-		if (current_irq_state == 1) {
+		else
 			disable_irq_nosync(irq);
-			current_irq_state = 0;
-		}
+		hdst->irq_btn_enabled = enable;
 	}
 	mutex_unlock(&hdst->irq_btn_lock);
 }
 
-static void headset_irq_detect_all_enable(int enable, unsigned int irq)
+static void headset_irq_detect_all_enable(bool enable, unsigned int irq)
 {
-	/* irq is enabled after request_irq() */
-	static int current_irq_state = 1;
 	struct sprd_headset *hdst = sprd_hdst;
 
 	if (!hdst) {
@@ -696,23 +689,18 @@ static void headset_irq_detect_all_enable(int enable, unsigned int irq)
 	}
 
 	mutex_lock(&hdst->irq_det_all_lock);
-	if (enable == 1) {
-		if (current_irq_state == 0) {
+	if (hdst->irq_det_all_enabled != enable) {
+		if (enable)
 			enable_irq(irq);
-			current_irq_state = 1;
-		}
-	} else {
-		if (current_irq_state == 1) {
+		else
 			disable_irq_nosync(irq);
-			current_irq_state = 0;
-		}
+		hdst->irq_det_all_enabled = enable;
 	}
 	mutex_unlock(&hdst->irq_det_all_lock);
 }
 
-static void headset_irq_detect_mic_enable(int enable, unsigned int irq)
+static void headset_irq_detect_mic_enable(bool enable, unsigned int irq)
 {
-	static int current_irq_state = 1;
 	struct sprd_headset *hdst = sprd_hdst;
 
 	if (!hdst) {
@@ -721,16 +709,12 @@ static void headset_irq_detect_mic_enable(int enable, unsigned int irq)
 	}
 
 	mutex_lock(&hdst->irq_det_mic_lock);
-	if (enable == 1) {
-		if (current_irq_state == 0) {
+	if (hdst->irq_det_mic_enabled != enable) {
+		if (enable)
 			enable_irq(irq);
-			current_irq_state = 1;
-		}
-	} else {
-		if (current_irq_state == 1) {
+		else
 			disable_irq_nosync(irq);
-			current_irq_state = 0;
-		}
+		hdst->irq_det_mic_enabled = enable;
 	}
 	mutex_unlock(&hdst->irq_det_mic_lock);
 }
@@ -1668,7 +1652,11 @@ out:
 		sprd_headset_vb_control(hdst, 1);
 		headset_button_irq_threshold(0);
 	}
-	headset_irq_detect_all_enable(1, hdst->irq_detect_all);
+	if (pdata->jack_type == JACK_TYPE_NC)
+		headset_irq_detect_mic_enable(hdst->plug_stat_last,
+					     hdst->irq_detect_mic);
+	headset_irq_detect_all_enable(pdata->jack_type != JACK_TYPE_NC ||
+				     !hdst->plug_stat_last, hdst->irq_detect_all);
 	pr_info("%s out\n", __func__);
 	up(&hdst->sem);
 }
@@ -1889,8 +1877,7 @@ static irqreturn_t headset_detect_mic_irq_handler(int irq, void *dev)
 	headset_irq_detect_mic_enable(0, hdst->irq_detect_mic);
 	headset_irq_detect_all_enable(0, hdst->irq_detect_all);
 	__pm_wakeup_event(hdst->det_all_wakelock, 2000);
-	queue_delayed_work(hdst->det_work_q,
-		&hdst->det_work, msecs_to_jiffies(0));
+	mod_delayed_work(hdst->det_all_work_q, &hdst->det_all_work, 0);
 	pr_info("headset_detect_mic_irq_handler out1\n");
 
 	return IRQ_HANDLED;
@@ -2024,7 +2011,9 @@ int sprd_headset_soc_probe(struct snd_soc_component *codec)
 	struct sprd_headset_platform_data *pdata = (hdst ? &hdst->pdata : NULL);
 	struct device *dev = codec->dev; /* digiatal part device */
 	unsigned int adie_chip_id = 0;
-	unsigned long irqflags = 0;
+	const unsigned long irq_flags = IRQF_ONESHOT | IRQF_NO_SUSPEND |
+					IRQF_NO_AUTOEN;
+	unsigned long trigger;
 	struct snd_soc_card *card = codec->card;
 
 	if (!hdst) {
@@ -2104,6 +2093,7 @@ int sprd_headset_soc_probe(struct snd_soc_component *codec)
 	hdst->btn_work_q = create_singlethread_workqueue("headset_button");
 	if (hdst->btn_work_q == NULL) {
 		pr_err("create_singlethread_workqueue for headset_button failed!\n");
+		ret = -ENOMEM;
 		goto failed_to_micbias_power_off;
 	}
 
@@ -2112,6 +2102,7 @@ int sprd_headset_soc_probe(struct snd_soc_component *codec)
 		create_singlethread_workqueue("headset_detect_all");
 	if (hdst->det_all_work_q == NULL) {
 		pr_err("create_singlethread_workqueue for headset_detect failed!\n");
+		ret = -ENOMEM;
 		goto failed_to_headset_detect;
 	}
 
@@ -2120,11 +2111,9 @@ int sprd_headset_soc_probe(struct snd_soc_component *codec)
 		create_singlethread_workqueue("headset_reg_dump");
 	if (hdst->reg_dump_work_q == NULL) {
 		pr_err("create_singlethread_workqueue for headset_reg_dump failed!\n");
+		ret = -ENOMEM;
 		goto failed_to_headset_reg_dump;
 	}
-	if (hdst->debug_level >= 2)
-		queue_delayed_work(hdst->reg_dump_work_q,
-			&hdst->reg_dump_work, msecs_to_jiffies(500));
 
 	INIT_WORK(&hdst->fc_work, headset_fc_work_func);
 
@@ -2149,24 +2138,21 @@ int sprd_headset_soc_probe(struct snd_soc_component *codec)
 		gpio_set_debounce(pdata->gpios[i], pdata->dbnc_times[i] * 1000);
 	}
 
-	irqflags = pdata->irq_trigger_levels[HDST_GPIO_BUTTON] ?
+	trigger = pdata->irq_trigger_levels[HDST_GPIO_BUTTON] ?
 		IRQF_TRIGGER_HIGH : IRQF_TRIGGER_LOW;
 	ret = devm_request_threaded_irq(
 		dev, hdst->irq_button, NULL, headset_button_irq_handler,
-		irqflags | IRQF_NO_SUSPEND, "headset_button", hdst);
+		irq_flags | trigger, "headset_button", hdst);
 	if (ret) {
 		pr_err("failed to request IRQ_%d(GPIO_%d)\n",
 			hdst->irq_button, pdata->gpios[HDST_GPIO_BUTTON]);
 		goto failed_to_request_irq;
 	}
-	/* Disable button irq before headset detected. */
-	headset_irq_button_enable(0, hdst->irq_button);
-
-	irqflags = pdata->irq_trigger_levels[HDST_GPIO_DET_ALL] ?
+	trigger = pdata->irq_trigger_levels[HDST_GPIO_DET_ALL] ?
 		IRQF_TRIGGER_HIGH : IRQF_TRIGGER_LOW;
 	ret = devm_request_threaded_irq(
 		dev, hdst->irq_detect_all, NULL, headset_detect_all_irq_handler,
-		irqflags | IRQF_NO_SUSPEND, "headset_detect", hdst);
+		irq_flags | trigger, "headset_detect", hdst);
 	if (ret < 0) {
 		pr_err("failed to request IRQ_%d(GPIO_%d)\n",
 			hdst->irq_detect_all, pdata->gpios[HDST_GPIO_DET_ALL]);
@@ -2174,11 +2160,11 @@ int sprd_headset_soc_probe(struct snd_soc_component *codec)
 	}
 
 	if (pdata->jack_type == JACK_TYPE_NC) {
-		irqflags = pdata->irq_trigger_levels[HDST_GPIO_DET_MIC] ?
+		trigger = pdata->irq_trigger_levels[HDST_GPIO_DET_MIC] ?
 			IRQF_TRIGGER_HIGH : IRQF_TRIGGER_LOW;
 		ret = devm_request_threaded_irq(dev, hdst->irq_detect_mic, NULL,
 			headset_detect_mic_irq_handler,
-			irqflags | IRQF_NO_SUSPEND, "headset_detect_mic", hdst);
+			irq_flags | trigger, "headset_detect_mic", hdst);
 		if (ret < 0) {
 			pr_err("failed to request IRQ_%d(GPIO_%d)\n",
 				hdst->irq_detect_mic,
@@ -2186,9 +2172,14 @@ int sprd_headset_soc_probe(struct snd_soc_component *codec)
 			goto failed_to_request_detect_mic_irq;
 		}
 	}
-	headset_debug_sysfs_init();
 	headset_adc_cal_from_efuse();
 	sprd_headset_power_regulator_init(hdst);
+	if (hdst->debug_level >= 2)
+		queue_delayed_work(hdst->reg_dump_work_q,
+			&hdst->reg_dump_work, msecs_to_jiffies(500));
+	headset_debug_sysfs_init();
+	/* Start with plug detection once the probe has finished setting up. */
+	headset_irq_detect_all_enable(true, hdst->irq_detect_all);
 
 	return 0;
 
@@ -2197,12 +2188,17 @@ failed_to_request_detect_mic_irq:
 failed_to_request_detect_irq:
 	devm_free_irq(dev, hdst->irq_button, hdst);
 failed_to_request_irq:
-	cancel_delayed_work_sync(&hdst->reg_dump_work);
+	wakeup_source_unregister(hdst->micbias_wakelock);
+	wakeup_source_unregister(hdst->btn_wakelock);
+	wakeup_source_unregister(hdst->det_all_wakelock);
 	destroy_workqueue(hdst->reg_dump_work_q);
+	hdst->reg_dump_work_q = NULL;
 failed_to_headset_reg_dump:
-	destroy_workqueue(hdst->det_work_q);
+	destroy_workqueue(hdst->det_all_work_q);
+	hdst->det_all_work_q = NULL;
 failed_to_headset_detect:
 	destroy_workqueue(hdst->btn_work_q);
+	hdst->btn_work_q = NULL;
 failed_to_micbias_power_off:
 	headmicbias_power_on(hdst, 0);
 

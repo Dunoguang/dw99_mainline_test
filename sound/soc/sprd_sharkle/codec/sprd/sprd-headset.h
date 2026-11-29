@@ -110,6 +110,9 @@ struct sprd_headset {
 	struct mutex irq_det_lock;
 	struct mutex irq_det_all_lock;
 	struct mutex irq_det_mic_lock;
+	bool irq_btn_enabled;
+	bool irq_det_all_enabled;
+	bool irq_det_mic_enabled;
 	struct delayed_work reg_dump_work;
 	struct workqueue_struct *reg_dump_work_q;
 	struct work_struct fc_work; /* for fast charge */

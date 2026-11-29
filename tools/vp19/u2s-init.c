@@ -33,12 +33,16 @@ bool vp19_arch_boot_systemd(const char *key_path, int log_fd);
 #endif
 #endif
 
-#define U2S_FEATURES "CRADLE_PARALLEL,INIT_EXIT"
+#define U2S_FILE_FEATURE "FILE_V2,FILE_CHUNK_65535"
+#define U2S_FEATURES "CRADLE_PARALLEL,INIT_EXIT," U2S_FILE_FEATURE
 
 enum {
     CHUNK = 768,
+    FILE_WINDOW = 16 * CHUNK,
+    LARGE_FILE_CHUNK = 65535,
+    LARGE_FILE_LINE = 4 * ((LARGE_FILE_CHUNK + 2) / 3) + 64,
     LINE_CAP = 4096,
-    REPLY_CAP = 32768,
+    REPLY_CAP = LARGE_FILE_LINE + 32768,
     REPLY_WATERMARK = 8192,
     NAME_CAP = 256,
     TOKEN_CAP = 128,
@@ -75,6 +79,21 @@ struct operation {
     size_t input_size;
 };
 
+struct file_transfer {
+    enum operation_kind kind;
+    int fd;
+    char id[9];
+    char name[NAME_CAP];
+    char partial[64];
+    size_t chunk;
+    size_t total;
+    size_t offset;
+    size_t end;
+    uint32_t checksum;
+    uint32_t expected;
+    uint64_t expires;
+};
+
 struct controller {
     const char *tty_path;
     const char *root_path;
@@ -89,13 +108,15 @@ struct controller {
     size_t panic_reply_bytes;
     unsigned char key[TOKEN_CAP];
     size_t key_len;
-    char line[LINE_CAP];
+    char line[LARGE_FILE_LINE];
     size_t line_len;
     bool discard_line;
     char reply[REPLY_CAP];
     size_t reply_head;
     size_t reply_tail;
     struct operation op;
+    struct file_transfer file;
+    unsigned char file_block[LARGE_FILE_CHUNK];
 };
 
 static volatile sig_atomic_t stopped;
@@ -183,24 +204,31 @@ static size_t reply_pending(const struct controller *s)
 static void reply(struct controller *s, const char *id, const char *kind,
                   const char *payload)
 {
-    char frame[CHUNK / 3 * 4 + 64];
-    int bytes = snprintf(frame, sizeof(frame), "\nU2S/1 %s %s%s%s\n", id,
-                         kind, payload ? " " : "", payload ? payload : "");
+    char header[64];
+    int prefix = snprintf(header, sizeof(header), "\nU2S/1 %s %s%s", id,
+                          kind, payload ? " " : "");
+    size_t length = payload ? strlen(payload) : 0;
+    size_t bytes = prefix + length + 1;
 
-    if (bytes < 0 || (size_t)bytes >= sizeof(frame) ||
-        (size_t)bytes > sizeof(s->reply) - reply_pending(s)) {
+    if (prefix < 0 || (size_t)prefix >= sizeof(header) ||
+        bytes > sizeof(s->reply) - reply_pending(s)) {
         s->reconnect = true;
         return;
     }
-    if ((size_t)bytes > sizeof(s->reply) - s->reply_tail) {
+    if (bytes > sizeof(s->reply) - s->reply_tail) {
         size_t remaining = reply_pending(s);
 
         memmove(s->reply, s->reply + s->reply_head, remaining);
         s->reply_head = 0;
         s->reply_tail = remaining;
     }
-    memcpy(s->reply + s->reply_tail, frame, bytes);
-    s->reply_tail += bytes;
+    memcpy(s->reply + s->reply_tail, header, prefix);
+    s->reply_tail += prefix;
+    if (payload) {
+        memcpy(s->reply + s->reply_tail, payload, length);
+        s->reply_tail += length;
+    }
+    s->reply[s->reply_tail++] = '\n';
 }
 
 static void reply_size(struct controller *s, const char *id, size_t size)
@@ -340,6 +368,266 @@ static int open_regular(int root, const char *name, struct stat *st)
         return -1;
     }
     return fd;
+}
+
+static uint32_t file_crc32(uint32_t crc, const unsigned char *data, size_t size)
+{
+    static uint32_t table[256];
+    static bool initialized;
+
+    if (!initialized) {
+        for (unsigned int i = 0; i < 256; i++) {
+            uint32_t value = i;
+
+            for (unsigned int bit = 0; bit < 8; bit++)
+                value = (value >> 1) ^ ((value & 1) ? 0xedb88320U : 0);
+            table[i] = value;
+        }
+        initialized = true;
+    }
+    crc ^= UINT32_MAX;
+    while (size--)
+        crc = table[(crc ^ *data++) & 0xff] ^ (crc >> 8);
+    return crc ^ UINT32_MAX;
+}
+
+static bool file_checksum(int fd, size_t length, uint32_t *checksum)
+{
+    unsigned char block[8192];
+    uint32_t crc = 0;
+
+    for (size_t offset = 0; offset < length;) {
+        size_t count = length - offset;
+        ssize_t size = TEMP_FAILURE_RETRY(pread(fd, block,
+                    count < sizeof(block) ? count : sizeof(block), offset));
+
+        if (size <= 0)
+            return false;
+        crc = file_crc32(crc, block, size);
+        offset += size;
+    }
+    *checksum = crc;
+    return true;
+}
+
+static bool parse_crc32(const char *text, uint32_t *crc)
+{
+    if (strlen(text) != 8 || strspn(text, "0123456789abcdef") != 8)
+        return false;
+    *crc = strtoul(text, NULL, 16);
+    return true;
+}
+
+static void close_file_transfer(struct file_transfer *file)
+{
+    if (file->fd >= 0)
+        close(file->fd);
+    *file = (struct file_transfer){.fd = -1};
+}
+
+static void file_error(struct controller *s, const char *message)
+{
+    reply_error(s, s->file.id, message);
+    close_file_transfer(&s->file);
+}
+
+static void file_ready(struct controller *s, size_t count)
+{
+    char ready[48];
+
+    snprintf(ready, sizeof(ready), "%zu:%08x", count, s->file.checksum);
+    reply(s, s->file.id, "READY", ready);
+}
+
+static void start_file_upload(struct controller *s)
+{
+    struct file_transfer *file = &s->file;
+    struct stat st;
+    uint32_t name_crc;
+    int existing = open_regular(s->root, file->name, &st);
+
+    if (existing >= 0) {
+        uint32_t crc;
+        bool complete = st.st_size == (off_t)file->total &&
+                        file_checksum(existing, file->total, &crc) &&
+                        crc == file->expected;
+
+        close(existing);
+        if (complete) {
+            reply_size(s, file->id, file->total);
+            close_file_transfer(file);
+        } else {
+            file_error(s, "Destination file already exists");
+        }
+        return;
+    }
+    if (fstatat(s->root, file->name, &st, AT_SYMLINK_NOFOLLOW) == 0 ||
+        errno != ENOENT) {
+        file_error(s, "Destination is unavailable");
+        return;
+    }
+
+    name_crc = file_crc32(0, (const unsigned char *)file->name, strlen(file->name));
+    snprintf(file->partial, sizeof(file->partial), ".u2s-upload-%08x-%zu-%08x",
+             name_crc, file->total, file->expected);
+    file->fd = openat(s->root, file->partial,
+                      O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (file->fd < 0 || fstat(file->fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077) ||
+        st.st_size < 0 || st.st_size > (off_t)file->total ||
+        !file_checksum(file->fd, st.st_size, &file->checksum) ||
+        lseek(file->fd, st.st_size, SEEK_SET) < 0) {
+        file_error(s, "Cannot open partial upload");
+        return;
+    }
+    file->kind = UPLOAD;
+    file->offset = st.st_size;
+    file_ready(s, file->offset);
+}
+
+static void start_file_transfer(struct controller *s, const char *id, const char *verb,
+                                char **fields, size_t count)
+{
+    struct file_transfer *file = &s->file;
+    bool upload = !strcmp(verb, "PUT2");
+    size_t required = upload ? 3 : 1;
+    struct stat st;
+
+    if (s->root < 0 || file->kind != IDLE || s->op.kind == UPLOAD ||
+        s->op.kind == DOWNLOAD || !strcmp(id, s->op.id)) {
+        reply_error(s, id, "File transfer unavailable or busy");
+        return;
+    }
+    strcpy(file->id, id);
+    file->chunk = CHUNK;
+    if (count == required + 1 &&
+        parse_length(fields[required], &file->chunk) && file->chunk == LARGE_FILE_CHUNK)
+        count--;
+    if (count != required || !basename_decode(fields[0], file->name) ||
+        (upload && (!parse_length(fields[1], &file->total) ||
+                   !parse_crc32(fields[2], &file->expected)))) {
+        file_error(s, "Invalid file transfer arguments");
+        return;
+    }
+    if (upload) {
+        start_file_upload(s);
+    } else {
+        file->fd = open_regular(s->root, file->name, &st);
+        if (file->fd < 0 || st.st_size < 0 || st.st_size > FILE_CAP ||
+            !file_checksum(file->fd, st.st_size, &file->checksum)) {
+            file_error(s, "Cannot read file for download");
+            return;
+        }
+        file->kind = DOWNLOAD;
+        file->total = st.st_size;
+        file_ready(s, file->total);
+    }
+    if (file->kind != IDLE)
+        file->expires = now_ms() + TRANSFER_MS;
+}
+
+static void file_upload_frame(struct controller *s, const char *verb,
+                               char **fields, size_t count)
+{
+    struct file_transfer *file = &s->file;
+
+    if (!strcmp(verb, "DATA") && count == 3) {
+        unsigned char *data = s->file_block;
+        size_t offset;
+        uint32_t crc;
+        ssize_t size = b64_decode(fields[2], data, file->chunk);
+
+        if (!parse_length(fields[0], &offset) || offset != file->offset ||
+            !parse_crc32(fields[1], &crc) || size <= 0 ||
+            (size_t)size > file->total - offset || file_crc32(0, data, size) != crc) {
+            file_error(s, "Upload offset or chunk checksum mismatch");
+            return;
+        }
+        if (!write_all(file->fd, data, size)) {
+            if (ftruncate(file->fd, offset))
+                unlinkat(s->root, file->partial, 0);
+            file_error(s, "Cannot write upload");
+            return;
+        }
+        file->offset += size;
+        file->checksum = file_crc32(file->checksum, data, size);
+        return;
+    }
+    if (!strcmp(verb, "SYNC") && !count) {
+        reply_size(s, file->id, file->offset);
+        return;
+    }
+    if (strcmp(verb, "END") || count || file->offset != file->total) {
+        file_error(s, "Incomplete upload");
+        return;
+    }
+    if (file->checksum != file->expected) {
+        unlinkat(s->root, file->partial, 0);
+        file_error(s, "Upload checksum mismatch");
+        return;
+    }
+    if (fsync(file->fd) ||
+        renameat2(s->root, file->partial, s->root, file->name, RENAME_NOREPLACE)) {
+        file_error(s, "Cannot publish upload");
+        return;
+    }
+    reply_size(s, file->id, file->total);
+    close_file_transfer(file);
+}
+
+static void file_frame(struct controller *s, const char *verb, char **fields, size_t count)
+{
+    struct file_transfer *file = &s->file;
+    size_t window = file->chunk == CHUNK ? FILE_WINDOW : file->chunk;
+    size_t offset, length;
+
+    if (!count && (!strcmp(verb, "CANCEL") ||
+                   (file->kind == UPLOAD && !strcmp(verb, "DISCARD")))) {
+        if (!strcmp(verb, "DISCARD") && unlinkat(s->root, file->partial, 0)) {
+            file_error(s, "Cannot discard partial upload");
+            return;
+        }
+        reply_size(s, file->id, file->offset);
+        close_file_transfer(file);
+        return;
+    }
+
+    file->expires = now_ms() + TRANSFER_MS;
+    if (file->kind == UPLOAD) {
+        file_upload_frame(s, verb, fields, count);
+    } else if (!strcmp(verb, "READ") && count == 2 &&
+               parse_length(fields[0], &offset) && parse_length(fields[1], &length) &&
+               offset <= file->total && length && length <= window &&
+               length <= file->total - offset) {
+        file->offset = offset;
+        file->end = offset + length;
+    } else {
+        file_error(s, "Invalid download range");
+    }
+}
+
+static void stream_file(struct controller *s)
+{
+    static char payload[LARGE_FILE_LINE];
+    struct file_transfer *file = &s->file;
+    unsigned char *data = s->file_block;
+    size_t length = file->end - file->offset;
+    ssize_t size = TEMP_FAILURE_RETRY(pread(file->fd, data,
+                            length < file->chunk ? length : file->chunk, file->offset));
+
+    if (size <= 0) {
+        file_error(s, "File changed during download");
+        return;
+    }
+    int prefix = snprintf(payload, sizeof(payload), "%zu:%08x:",
+                          file->offset, file_crc32(0, data, size));
+
+    b64_encode(data, size, payload + prefix);
+    reply(s, file->id, "DATA", payload);
+    file->offset += size;
+    file->expires = now_ms() + TRANSFER_MS;
+    if (file->offset == file->end)
+        reply_size(s, file->id, file->offset);
 }
 
 static void run_child(int executable, int output, int root, char **argv)
@@ -708,8 +996,8 @@ static void command(struct controller *s)
         reply(s, id, "OK", "PONG");
         return;
     }
-    if (!strcmp(verb, "CAPS") && !count && system_control) {
-        reply(s, id, "OK", U2S_FEATURES);
+    if (!strcmp(verb, "CAPS") && !count) {
+        reply(s, id, "OK", system_control ? U2S_FEATURES : U2S_FILE_FEATURE);
         return;
     }
     if (!strcmp(verb, "VERSION") && !count) {
@@ -730,6 +1018,7 @@ static void command(struct controller *s)
             reply(s, id, "OK", NULL);
         } else {
             clear_operation(s);
+            close_file_transfer(&s->file);
             reply_error(s, id, "Authentication failed");
         }
         return;
@@ -756,6 +1045,14 @@ static void command(struct controller *s)
         s->reboot_at = now_ms() + RESTART_DELAY_MS;
         return;
     }
+    if (s->file.kind != IDLE && !strcmp(id, s->file.id)) {
+        file_frame(s, verb, fields, count);
+        return;
+    }
+    if (!strcmp(verb, "PUT2") || !strcmp(verb, "GET2")) {
+        start_file_transfer(s, id, verb, fields, count);
+        return;
+    }
     if (s->op.kind != IDLE) {
         if (s->op.kind == UPLOAD && !strcmp(id, s->op.id))
             upload_frame(s, verb, fields, count);
@@ -778,6 +1075,10 @@ static void command(struct controller *s)
     }
 #endif
     if (!strcmp(verb, "PUT") || !strcmp(verb, "GET") || !strcmp(verb, "EXEC")) {
+        if (s->file.kind != IDLE && strcmp(verb, "EXEC")) {
+            reply_error(s, id, "Another file transfer is active");
+            return;
+        }
         if (s->root >= 0)
             start_operation(s, id, verb, fields, count);
         else
@@ -805,7 +1106,10 @@ static void consume(struct controller *s, const char *input, size_t size)
             if (s->reconnect)
                 return;
         } else if (!s->discard_line) {
-            if (s->line_len == sizeof(s->line) - 1 ||
+            size_t cap = s->file.kind == UPLOAD && s->file.chunk == LARGE_FILE_CHUNK ?
+                         sizeof(s->line) : LINE_CAP;
+
+            if (s->line_len >= cap - 1 ||
                 ((ch < ' ' || ch > '~') && ch != '\r'))
                 s->discard_line = true;
             else
@@ -919,6 +1223,7 @@ static int open_channel(const char *path)
 static void disconnect(struct controller *s)
 {
     clear_operation(s);
+    close_file_transfer(&s->file);
     if (s->panic_reply_bytes)
         cancel_panic(s);
     close(s->tty);
@@ -990,17 +1295,20 @@ static void loop(struct controller *s)
         }
         if (op->expires && now >= op->expires)
             fail_operation(s, "Operation timed out");
+        if (s->file.expires && now >= s->file.expires)
+            file_error(s, "File transfer timed out");
 
         size_t pending = reply_pending(s);
         bool process = op->kind == EXECUTE || op->kind == SHELL;
         bool stream = pending <= REPLY_WATERMARK;
+        bool download = s->file.kind == DOWNLOAD && s->file.offset < s->file.end;
 
         fds[0] = (struct pollfd){.fd = s->tty, .events = POLLIN | (pending ? POLLOUT : 0)};
         fds[1] = (struct pollfd){
             .fd = process && (stream || op->input_size) ? op->fd : -1,
             .events = (stream ? POLLIN : 0) | (op->input_size ? POLLOUT : 0),
         };
-        if (poll(fds, 2, stream && op->kind == DOWNLOAD ? 0 : 100) < 0)
+        if (poll(fds, 2, stream && (op->kind == DOWNLOAD || download) && s->tty >= 0 ? 0 : 100) < 0)
             continue;
 
         if (fds[0].revents & POLLOUT)
@@ -1028,6 +1336,9 @@ static void loop(struct controller *s)
              ((op->kind == EXECUTE || op->kind == SHELL) &&
               (op->fd < 0 || (fds[1].fd == op->fd && fds[1].revents)))))
             stream_output(s);
+        if (s->tty >= 0 && reply_pending(s) <= REPLY_WATERMARK &&
+            s->file.kind == DOWNLOAD && s->file.offset < s->file.end)
+            stream_file(s);
     }
 }
 
@@ -1110,13 +1421,13 @@ static int open_root(const char *path)
 
 int main(int argc, char *argv[])
 {
+    static struct controller s;
     const char *key_path = "/etc/u2s-control.key";
     char cmdline_tty[256];
-    struct controller s = {
-        .tty_path = "/dev/u2s", .root_path = "/run/u2s-test",
-        .tty = -1, .root = -1, .panic_fd = -1, .op.fd = -1,
-    };
 
+    s.tty_path = "/dev/u2s";
+    s.root_path = "/run/u2s-test";
+    s.tty = s.root = s.panic_fd = s.op.fd = s.file.fd = -1;
     umask(022);
     if (getpid() == 1) {
         mount_fs("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);

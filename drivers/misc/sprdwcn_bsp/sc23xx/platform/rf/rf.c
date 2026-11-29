@@ -2,6 +2,7 @@
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/file.h>
+#include <linux/firmware.h>
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/kdev_t.h>
@@ -14,6 +15,7 @@
 #include <linux/proc_fs.h>
 #include <linux/sdiom_rx_api.h>
 #include <linux/sdiom_tx_api.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/timer.h>
@@ -31,6 +33,8 @@
 #define SYSTEM_WIFI_CONFIG_AD_FILE "/system/etc/wcn/connectivity_configure.ini"
 #define VENDOR_WIFI_CALI_AD_FILE "/vendor/etc/wcn/connectivity_calibration.ini"
 #define SYSTEM_WIFI_CALI_AD_FILE "/system/etc/wcn/connectivity_calibration.ini"
+#define WIFI_CONFIG_FIRMWARE "sprd/marlin2/connectivity_configure.ini"
+#define WIFI_CALI_FIRMWARE "sprd/marlin2/connectivity_calibration.ini"
 #define WIFI_CALI_DUMP_FILE "/mnt/vendor/wcn/connectivity_calibration_bak.ini"
 
 #define CONF_TYPE 1
@@ -458,7 +462,7 @@ static int wifi_nvm_set_cmd(struct nvm_name_table *pTable,
 	return 0;
 }
 
-static void get_cmd_par(char *str, struct nvm_cali_cmd *cmd)
+static void get_cmd_par(const char *str, struct nvm_cali_cmd *cmd)
 {
 	int i, j, bufType, cType, flag;
 	char tmp[128];
@@ -548,7 +552,7 @@ static struct nvm_name_table *cali_table_match(struct nvm_cali_cmd *cmd)
 	return pTable;
 }
 
-static int wifi_nvm_buf_operate(char *pBuf, int file_len,
+static int wifi_nvm_buf_operate(const char *pBuf, int file_len,
 				const int type, void *p_data)
 {
 	int i, p;
@@ -627,6 +631,28 @@ static int wifi_nvm_parse(const char *path, const int type, void *p_data)
 	return 0;
 }
 
+static int wifi_nvm_load_firmware(const char *name, int type, void *data)
+{
+	const struct firmware *fw;
+	int ret;
+
+	ret = request_firmware_direct(&fw, name, NULL);
+	if (ret)
+		return ret;
+
+	if (!fw->size || fw->size > SZ_64K) {
+		ret = -EINVAL;
+	} else {
+		ret = wifi_nvm_buf_operate((const char *)fw->data, fw->size, type, data);
+		if (!ret)
+			pr_info("loaded WCN RF parameters %s (%zu bytes)\n",
+				name, fw->size);
+	}
+	release_firmware(fw);
+
+	return ret;
+}
+
 int get_connectivity_config_param(struct wifi_config_t *p)
 {
 	int ret;
@@ -657,7 +683,9 @@ int get_connectivity_config_param(struct wifi_config_t *p)
 		}
 #endif
 		pr_info("%s path : %s\n", __func__, path);
-		return wifi_nvm_parse(path, CONF_TYPE, (void *)p);
+		ret = wifi_nvm_parse(path, CONF_TYPE, p);
+		if (ret < 0)
+			return wifi_nvm_load_firmware(WIFI_CONFIG_FIRMWARE, CONF_TYPE, p);
 	}
 	return ret;
 }
@@ -693,7 +721,9 @@ int get_connectivity_cali_param(struct wifi_cali_t *p)
 		}
 #endif
 		pr_info("%s path : %s\n", __func__, path);
-		return wifi_nvm_parse(path, CALI_TYPE, (void *)p);
+		ret = wifi_nvm_parse(path, CALI_TYPE, p);
+		if (ret < 0)
+			return wifi_nvm_load_firmware(WIFI_CALI_FIRMWARE, CALI_TYPE, p);
 	}
 	return ret;
 }

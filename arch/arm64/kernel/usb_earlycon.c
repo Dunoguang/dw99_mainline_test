@@ -8,6 +8,7 @@
 #include <linux/console.h>
 #include <linux/export.h>
 #include <linux/fs.h>
+#include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/kfifo.h>
 #include <linux/minmax.h>
@@ -17,7 +18,6 @@
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
-#include <linux/workqueue.h>
 #include <linux/of_fdt.h>
 #include <linux/usb/musb-earlycon.h>
 #include <asm/early_ioremap.h>
@@ -91,7 +91,9 @@
 
 #define U2S_RX_MAX_PACKET	512
 #define U2S_RX_FIFO_SIZE	4096
-#define U2S_POLL_MS		10
+#define U2S_IDLE_POLL_US		10000
+#define U2S_ACTIVE_POLL_US	250
+#define U2S_ACTIVE_MS		25
 
 static unsigned int musb_ec_packet;
 static unsigned int musb_rx_packet;
@@ -99,8 +101,11 @@ static bool musb_console_registered;
 static bool musb_inherited;
 static bool musb_u2s_registered;
 static bool musb_u2s_opened;
+static ktime_t musb_u2s_active_until;
+static struct hrtimer musb_u2s_timer;
 static DEFINE_RAW_SPINLOCK(musb_io_lock);
 static DEFINE_MUTEX(musb_u2s_device_lock);
+static DEFINE_MUTEX(musb_u2s_open_lock);
 static DEFINE_MUTEX(musb_u2s_read_lock);
 static DEFINE_MUTEX(musb_u2s_write_lock);
 static DECLARE_WAIT_QUEUE_HEAD(musb_u2s_rx_wait);
@@ -225,11 +230,10 @@ static bool musb_u2s_receive(void)
 	return len != 0;
 }
 
-static void musb_u2s_service(struct work_struct *work);
-static DECLARE_DELAYED_WORK(musb_u2s_work, musb_u2s_service);
-
-static void musb_u2s_service(struct work_struct *work)
+static enum hrtimer_restart musb_u2s_service(struct hrtimer *timer)
 {
+	ktime_t now = hrtimer_cb_get_time(timer);
+	unsigned int interval;
 	unsigned long flags;
 	__poll_t events, tx_events;
 	bool received = false;
@@ -237,11 +241,16 @@ static void musb_u2s_service(struct work_struct *work)
 	raw_spin_lock_irqsave(&musb_io_lock, flags);
 	if (!musb_inherited || !musb_u2s_opened) {
 		raw_spin_unlock_irqrestore(&musb_io_lock, flags);
-		return;
+		return HRTIMER_NORESTART;
 	}
-	if (musb_ec_connected())
+	if (musb_ec_connected()) {
 		received = musb_u2s_receive();
-	schedule_delayed_work(&musb_u2s_work, msecs_to_jiffies(U2S_POLL_MS));
+		if (received)
+			musb_u2s_active_until = ktime_add_ms(now, U2S_ACTIVE_MS);
+	}
+	/* EP6 can NAK the next packet until software drains the current one. */
+	interval = ktime_before(now, musb_u2s_active_until) ?
+		U2S_ACTIVE_POLL_US : U2S_IDLE_POLL_US;
 	raw_spin_unlock_irqrestore(&musb_io_lock, flags);
 
 	events = musb_u2s_events();
@@ -251,6 +260,9 @@ static void musb_u2s_service(struct work_struct *work)
 	tx_events = events & (EPOLLOUT | EPOLLWRNORM | EPOLLERR | EPOLLHUP);
 	if (tx_events)
 		wake_up_interruptible_poll(&musb_u2s_tx_wait, tx_events);
+
+	hrtimer_forward_now(timer, ns_to_ktime(interval * NSEC_PER_USEC));
+	return HRTIMER_RESTART;
 }
 
 static int musb_u2s_open(struct inode *inode, struct file *file)
@@ -258,6 +270,7 @@ static int musb_u2s_open(struct inode *inode, struct file *file)
 	unsigned long flags;
 	int ret = 0;
 
+	mutex_lock(&musb_u2s_open_lock);
 	raw_spin_lock_irqsave(&musb_io_lock, flags);
 	if (!musb_ec_connected()) {
 		ret = -ENODEV;
@@ -266,9 +279,12 @@ static int musb_u2s_open(struct inode *inode, struct file *file)
 	} else {
 		kfifo_reset(&musb_u2s_rx);
 		musb_u2s_opened = true;
-		schedule_delayed_work(&musb_u2s_work, 0);
+		musb_u2s_active_until = 0;
 	}
 	raw_spin_unlock_irqrestore(&musb_io_lock, flags);
+	if (!ret)
+		hrtimer_start(&musb_u2s_timer, 0, HRTIMER_MODE_REL);
+	mutex_unlock(&musb_u2s_open_lock);
 	return ret ?: stream_open(inode, file);
 }
 
@@ -276,9 +292,12 @@ static int musb_u2s_close(struct inode *inode, struct file *file)
 {
 	unsigned long flags;
 
+	mutex_lock(&musb_u2s_open_lock);
 	raw_spin_lock_irqsave(&musb_io_lock, flags);
 	musb_u2s_opened = false;
 	raw_spin_unlock_irqrestore(&musb_io_lock, flags);
+	hrtimer_cancel(&musb_u2s_timer);
+	mutex_unlock(&musb_u2s_open_lock);
 	return 0;
 }
 
@@ -344,6 +363,8 @@ static ssize_t musb_u2s_write(struct file *file, const char __user *buf,
 		}
 		raw_spin_lock_irqsave(&musb_io_lock, flags);
 		ret = musb_ec_send(data, chunk);
+		if (!ret || ret == -EAGAIN)
+			musb_u2s_active_until = ktime_add_ms(ktime_get(), U2S_ACTIVE_MS);
 		raw_spin_unlock_irqrestore(&musb_io_lock, flags);
 		if (ret == -EAGAIN && !(file->f_flags & O_NONBLOCK)) {
 			ret = wait_event_interruptible(musb_u2s_tx_wait,
@@ -390,6 +411,8 @@ static int __init musb_u2s_register(void)
 
 	mutex_lock(&musb_u2s_device_lock);
 	if (musb_inherited && musb_rx_packet) {
+		hrtimer_setup(&musb_u2s_timer, musb_u2s_service, CLOCK_MONOTONIC,
+			      HRTIMER_MODE_REL);
 		ret = misc_register(&musb_u2s_dev);
 		musb_u2s_registered = !ret;
 	}
@@ -543,8 +566,10 @@ void musb_earlycon_release_phy(phys_addr_t phy_base)
 	if (musb_u2s_registered) {
 		misc_deregister(&musb_u2s_dev);
 		musb_u2s_registered = false;
+		mutex_lock(&musb_u2s_open_lock);
+		hrtimer_cancel(&musb_u2s_timer);
+		mutex_unlock(&musb_u2s_open_lock);
 	}
-	cancel_delayed_work_sync(&musb_u2s_work);
 	wake_up_interruptible_poll(&musb_u2s_rx_wait, EPOLLERR | EPOLLHUP);
 	wake_up_interruptible_poll(&musb_u2s_tx_wait, EPOLLERR | EPOLLHUP);
 	mutex_unlock(&musb_u2s_device_lock);

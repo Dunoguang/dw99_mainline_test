@@ -223,7 +223,6 @@ static struct platform_driver vbc_rxpx_codec_sc27xx_driver = {
 		   of_match_ptr(vbc_rxpx_codec_sc27xx_of_match),
 		   },
 	.probe = vbc_rxpx_codec_sc27xx_probe,
-	.remove = asoc_sprd_card_remove,
 	.shutdown = sprd_asoc_shutdown,
 };
 

@@ -117,10 +117,22 @@ struct sprdwl_sched_scan_buf {
 	size_t ie_len;
 };
 
+/* Regulatory domain layout consumed by the SC2332 firmware. */
+struct sprdwl_reg_rule {
+	__le32 start_freq_khz;
+	__le32 end_freq_khz;
+	__le32 max_bandwidth_khz;
+	__le32 max_antenna_gain;
+	__le32 max_eirp;
+	__le32 flags;
+	__le32 dfs_cac_ms;
+};
+
 struct sprdwl_ieee80211_regdomain {
-	u32 n_reg_rules;
+	__le32 n_reg_rules;
 	char alpha2[2];
-	struct ieee80211_reg_rule reg_rules[];
+	u8 reserved[2];
+	struct sprdwl_reg_rule reg_rules[];
 };
 
 struct sprdwl_vif;

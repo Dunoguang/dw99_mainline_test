@@ -623,6 +623,7 @@ int swcnblk_get(u8 dst, u8 channel, struct swcnblk_blk *blk, int timeout)
 	spin_lock_irqsave(&ring->p_txlock, flags);
 	if (poolhd->txblk_rdptr != poolhd->txblk_wrptr &&
 	    swcnblk->state == SWCNBLK_STATE_READY) {
+		dma_rmb();
 		txpos = swcnblk_get_ringpos(poolhd->txblk_rdptr,
 					    poolhd->txblk_count);
 		blk->addr = swcnblk->smem_blk_virt +
@@ -679,6 +680,7 @@ static int swcnblk_send_ex(u8 dst, u8 channel,
 	pr_debug("swcnblk_send: channel=%d, wrptr=%d, txpos=%d, addr=%x\n",
 		 channel, ringhd->txblk_wrptr,
 		 txpos, ring->r_txblks[txpos].addr);
+	dma_wmb();
 	ringhd->txblk_wrptr = ringhd->txblk_wrptr + 1;
 
 	if (swcnblk->state == SWCNBLK_STATE_READY) {
@@ -783,6 +785,7 @@ int swcnblk_receive(u8 dst, u8 channel,
 
 	if (ringhd->rxblk_wrptr != ringhd->rxblk_rdptr &&
 	    swcnblk->state == SWCNBLK_STATE_READY) {
+		dma_rmb();
 		rxpos = swcnblk_get_ringpos(ringhd->rxblk_rdptr,
 					    ringhd->rxblk_count);
 		blk->addr = ring->r_rxblks[rxpos].addr -
@@ -891,6 +894,7 @@ int swcnblk_release(u8 dst, u8 channel, struct swcnblk_blk *blk)
 				     swcnblk->smem_blk_virt +
 				     swcnblk->mapped_smem_addr;
 	ring->p_rxblks[rxpos].length = poolhd->rxblk_size;
+	dma_wmb();
 	poolhd->rxblk_wrptr = poolhd->rxblk_wrptr + 1;
 	pr_debug("swcnblk_release: addr=%x\n", ring->p_rxblks[rxpos].addr);
 

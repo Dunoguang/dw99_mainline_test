@@ -19,10 +19,11 @@ void v7_dma_flush_range(const void *, const void *);
 
 #ifdef CONFIG_64BIT
 #ifdef CONFIG_ARM64
+/* The payload is vmapped, so cache maintenance uses the mapped VA. */
 #define SWCN_DATA_TO_SKB_CACHE_INV(start, end) \
-	arch_sync_dma_for_cpu(virt_to_phys(start), (size_t)((end) - (start)), DMA_FROM_DEVICE)
+	dcache_inval_poc((unsigned long)(start), (unsigned long)(end))
 #define SKB_DATA_TO_SWCN_CACHE_FLUSH(start, end) \
-	arch_sync_dma_for_device(virt_to_phys(start), (size_t)((end) - (start)), DMA_TO_DEVICE)
+	dcache_clean_poc((unsigned long)(start), (unsigned long)(end))
 #else /* x86 */
 #define SWCN_DATA_TO_SKB_CACHE_INV(start, end) \
 	clflush_cache_range(start, (end - start))

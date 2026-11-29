@@ -27,3 +27,15 @@ TESTER uses the same key. Package the kernel, ramdisk, and a VP19 DTB with
 After Arch starts, init sends `U2SSHELLREADY` and handles the authenticated
 U2S Shell session. TESTER's cradle heartbeat starts and renews the 30-second
 watchdog through `/dev/cradle`. Exiting the shell requests a reboot from init.
+
+Init advertises `FILE_V2` for authenticated transfers in `/run/u2s-test`.
+TESTER's Shell page accepts `:put LOCAL [REMOTE]` and `:get REMOTE [LOCAL]`.
+Transfers use a separate operation slot and verify each block and the entire
+file with CRC32. Uploads are published with mode `0600` after verification.
+Repeat an interrupted transfer to resume from the saved partial file. Device
+partials are kept in `/run` for the current boot. Legacy `PUT` and `GET`
+remain available for older host tools.
+
+When init advertises `FILE_CHUNK_65535`, the host can append `65535` to
+`PUT2` or `GET2` to use one verified payload of up to 65,535 bytes per
+window. Requests that omit the size use 768-byte blocks and a 12 KiB window.

@@ -237,7 +237,6 @@ static struct platform_driver sprd_asoc_i2s_driver = {
 		   .of_match_table = of_match_ptr(i2s_null_codec_of_match),
 		   },
 	.probe = sprd_asoc_i2s_probe,
-	.remove = asoc_sprd_card_remove,
 };
 
 static int __init sprd_asoc_i2s_init(void)

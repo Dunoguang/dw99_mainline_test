@@ -173,7 +173,7 @@ asoc_sprd_card_sub_parse_of(struct device_node *np,
 	if (args_count)
 		*args_count = args.args_count;
 	/* Get dai->name */
-	ret = snd_soc_of_get_dai_name(np, name, 0);
+	ret = snd_soc_get_dai_name(&args, name);
 	if (ret < 0) {
 		pr_err("ERR: %s get dai name for '%s' failed!(%d)\n",
 		       __func__, np->name, ret);
@@ -209,8 +209,10 @@ asoc_sprd_card_sub_parse_of(struct device_node *np,
 		dai->sysclk = val;
 	} else {
 		clk = of_clk_get(args.np, 0);
-		if (!IS_ERR(clk))
+		if (!IS_ERR(clk)) {
 			dai->sysclk = clk_get_rate(clk);
+			clk_put(clk);
+		}
 	}
 
 	return 0;
@@ -387,9 +389,7 @@ static int asoc_sprd_card_dai_link_of_misc(struct device_node *node,
 }
 
 /*
- * If codec parsing failed, uses a dummy component(defined in
- * soc-utils.c and dummy-codec.c). If you wanna use a dummy
- * codec explicitly, you can write your dts like this,
+ * A zero phandle selects a dummy codec.
  *	codec {
  *		sound-dai = <0 1>;
  *	};
@@ -399,7 +399,7 @@ static int asoc_sprd_card_dai_link_of_misc(struct device_node *node,
  *	1: dummy dai with only playback.
  */
 static int asoc_sprd_card_dummy_codec_sel(struct device_node *np,
-					  struct snd_soc_dai_link *dai_link)
+					 struct snd_soc_dai_link_component *codec)
 {
 	int ret = 0;
 	u32 val[2];
@@ -417,11 +417,10 @@ static int asoc_sprd_card_dummy_codec_sel(struct device_node *np,
 	}
 
 	if (val[1] == 1) {	/* dummy playback-only codec */
-		dai_link->codecs[0].dai_name = "sprd-dummy-playback-dai";
-		dai_link->codecs[0].name = "sprd-dummy-playback";
+		codec->dai_name = "sprd-dummy-playback-dai";
+		codec->name = "sprd-dummy-playback";
 	} else {
-		dai_link->codecs[0].dai_name = "snd-soc-dummy-dai";
-		dai_link->codecs[0].name = "snd-soc-dummy";
+		*codec = snd_soc_dummy_dlc;
 	}
 
 	return 0;
@@ -481,15 +480,10 @@ static int asoc_sprd_card_dai_link_of(struct device_node *node,
 					  &dai_props->codecs[0].of_node,
 					  &dai_props->codecs[0].dai_name,
 					  NULL);
-	if (ret < 0) {
-		if (-ENOENT == ret) {
-			pr_info("%s: parse for codec failed. Go to use a dummy codec.\n",
-			     __func__);
-			ret = asoc_sprd_card_dummy_codec_sel(codec, dai_link);
-			if (ret)
-				goto dai_link_of_err;
-		}
-	}
+	if (ret == -ENOENT && !dai_props->codecs[0].of_node)
+		ret = asoc_sprd_card_dummy_codec_sel(codec, &dai_props->codecs[0]);
+	if (ret)
+		goto dai_link_of_err;
 
 	dai_link->cpus = dai_props->cpus;
 	dai_link->num_cpus = 1;
@@ -501,6 +495,7 @@ static int asoc_sprd_card_dai_link_of(struct device_node *node,
 	if (!dai_props->cpus[0].dai_name ||
 	    !dai_props->codecs[0].dai_name) {
 		dev_err(dev, "%s: xx_dai_name is NULL\n", __func__);
+		ret = -EINVAL;
 		goto dai_link_of_err;
 	}
 
@@ -509,10 +504,12 @@ static int asoc_sprd_card_dai_link_of(struct device_node *node,
 
 		ret = of_parse_phandle_with_args(plat, "sound-dai",
 						 "#sound-dai-cells", 0, &args);
+		if (ret)
+			goto dai_link_of_err;
 		dai_props->platforms[0].of_node = args.np;
 	} else {
 		/* Assumes platform == cpu */
-		dai_props->platforms[0].of_node = dai_props->cpus[0].of_node;
+		dai_props->platforms[0].of_node = of_node_get(dai_props->cpus[0].of_node);
 	}
 
 	/* DAI link name is created from CPU/CODEC dai name */
@@ -554,15 +551,14 @@ static int asoc_sprd_card_dai_link_of(struct device_node *node,
 
 dai_link_of_err:
 	of_node_put(cpu);
-	if (plat)
-		of_node_put(plat);
+	of_node_put(plat);
 	of_node_put(codec);
 
 	return ret;
 }
 
 static int asoc_sprd_card_parse_of(struct device_node *node,
-				   struct sprd_card_data *priv)
+				   struct sprd_card_data *priv, bool has_links)
 {
 	struct device *dev = sprd_priv_to_dev(priv);
 	struct gpio_desc *hp_desc, *mic_desc;
@@ -619,7 +615,7 @@ static int asoc_sprd_card_parse_of(struct device_node *node,
 	dev_dbg(dev, "is_fm_open_src=%u\n", priv->is_fm_open_src);
 
 	/* Single/Muti DAI link(s) & New style of DT node */
-	if (of_get_child_by_name(node, "sprd-audio-card,dai-link")) {
+	if (has_links) {
 		struct device_node *np = NULL;
 		int i = 0;
 
@@ -684,20 +680,25 @@ static int asoc_sprd_card_parse_of(struct device_node *node,
 	return sprd_asoc_card_parse_smartamp_boost(dev, &priv->boost_data);
 }
 
-/* Decrease the reference count of the device nodes */
-static int asoc_sprd_card_unref(struct snd_soc_card *card)
+static void asoc_sprd_card_unref(void *data)
 {
-	struct snd_soc_dai_link *dai_link;
-	int num_links;
+	struct sprd_card_data *priv = data;
+	int i;
 
-	for (num_links = 0, dai_link = card->dai_link;
-	     num_links < card->num_links; num_links++, dai_link++) {
-		of_node_put(dai_link->cpus[0].of_node);
-		of_node_put(dai_link->platforms[0].of_node);
-		of_node_put(dai_link->codecs[0].of_node);
+	for (i = 0; i < priv->snd_card.num_links; i++) {
+		struct sprd_dai_props *props = &priv->dai_props[i];
+
+		clk_put(props->codec_dai.clk);
+		clk_put(props->cpu_dai.clk);
+		of_node_put(props->codecs[0].of_node);
+		of_node_put(props->platforms[0].of_node);
+		of_node_put(props->cpus[0].of_node);
 	}
+}
 
-	return 0;
+static void asoc_sprd_card_unregister_hook(void *data)
+{
+	sprd_asoc_ext_hook_unregister(data);
 }
 
 /**
@@ -714,14 +715,19 @@ int asoc_sprd_card_probe(struct platform_device *pdev,
 	struct sprd_card_data *priv;
 	struct snd_soc_dai_link *dai_link;
 	struct device_node *np = pdev->dev.of_node;
+	struct device_node *link;
 	struct device *dev = &pdev->dev;
+	bool has_links;
 	int num_links, ret;
 
+	if (!np || !of_device_is_available(np))
+		return -ENODEV;
+
 	/* Get the number of DAI links */
-	if (np && of_get_child_by_name(np, "sprd-audio-card,dai-link"))
-		num_links = of_get_child_count(np);
-	else
-		num_links = 1;
+	link = of_get_child_by_name(np, "sprd-audio-card,dai-link");
+	has_links = !!link;
+	of_node_put(link);
+	num_links = has_links ? of_get_child_count(np) : 1;
 
 	/* Allocate the private data and the DAI link array */
 	priv = devm_kzalloc(dev,
@@ -747,40 +753,25 @@ int asoc_sprd_card_probe(struct platform_device *pdev,
 	if (!priv->dai_props)
 		return -ENOMEM;
 
-	if (np && of_device_is_available(np)) {
+	ret = devm_add_action_or_reset(dev, asoc_sprd_card_unref, priv);
+	if (ret)
+		return ret;
 
-		ret = asoc_sprd_card_parse_of(np, priv);
-		if (ret < 0) {
-			if (ret != -EPROBE_DEFER)
-				dev_err(dev, "parse error %d\n", ret);
-			goto err;
-		}
+	ret = asoc_sprd_card_parse_of(np, priv, has_links);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "Failed to parse sound card\n");
 
-	} else {
-		/* Non-dt way hasn't been presented. */
-		pr_err("ERR: %s sound node in dts is not available!\n",
-		       __func__);
-		ret = -ENODEV;
-		goto err;
+	if (!sprd_asoc_ext_hook_register(&priv->ext_hook)) {
+		ret = devm_add_action_or_reset(dev, asoc_sprd_card_unregister_hook,
+					       &priv->ext_hook);
+		if (ret)
+			return ret;
 	}
 
 	snd_soc_card_set_drvdata(&priv->snd_card, priv);
-
 	*card = &priv->snd_card;
 
-	sprd_asoc_ext_hook_register(&priv->ext_hook);
-
-err:
-	asoc_sprd_card_unref(&priv->snd_card);
-
-	return ret;
-}
-
-void asoc_sprd_card_remove(struct platform_device *pdev)
-{
-	struct snd_soc_card *card = platform_get_drvdata(pdev);
-
-	asoc_sprd_card_unref(card);
+	return 0;
 }
 
 MODULE_ALIAS("platform:asoc-sprd-card");

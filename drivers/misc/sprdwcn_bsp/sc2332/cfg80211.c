@@ -2358,95 +2358,71 @@ static struct cfg80211_ops sprdwl_cfg80211_ops = {
 	.tdls_cancel_channel_switch = sprdwl_cfg80211_tdls_cancel_chan_switch,
 };
 
+static_assert(sizeof(struct sprdwl_reg_rule) == 28);
+static_assert(offsetof(struct sprdwl_ieee80211_regdomain, reg_rules) == 8);
+
 static void sprdwl_reg_notify(struct wiphy *wiphy,
 			      struct regulatory_request *request)
 {
 	struct sprdwl_priv *priv = wiphy_priv(wiphy);
+	struct sprdwl_ieee80211_regdomain *rd;
 	struct ieee80211_supported_band *sband;
-	struct ieee80211_channel *chan;
-	const struct ieee80211_freq_range *freq_range;
-	const struct ieee80211_reg_rule *reg_rule;
-	struct sprdwl_ieee80211_regdomain *rd = NULL;
-	u32 band, channel, i;
-	u32 last_start_freq;
-	u32 n_rules = 0, rd_size;
+	unsigned int n_channels = 0, n_rules = 0;
+	int band, channel;
 
 	wiphy_info(wiphy, "%s %c%c initiator %d hint_type %d\n", __func__,
 		   request->alpha2[0], request->alpha2[1],
 		   request->initiator, request->user_reg_hint_type);
 
-	/* Figure out the actual rule number */
 	for (band = 0; band < NUM_NL80211_BANDS; band++) {
 		sband = wiphy->bands[band];
-		if (!sband)
-			continue;
-
-		last_start_freq = 0;
-		for (channel = 0; channel < sband->n_channels; channel++) {
-			chan = &sband->channels[channel];
-
-			reg_rule =
-			    freq_reg_info(wiphy, MHZ_TO_KHZ(chan->center_freq));
-			if (IS_ERR(reg_rule))
-				continue;
-
-			freq_range = &reg_rule->freq_range;
-			if (last_start_freq != freq_range->start_freq_khz) {
-				last_start_freq = freq_range->start_freq_khz;
-				n_rules++;
-			}
-		}
+		if (sband)
+			n_channels += sband->n_channels;
 	}
 
-	rd_size = sizeof(struct sprdwl_ieee80211_regdomain) +
-	    n_rules * sizeof(struct ieee80211_reg_rule);
-
-	rd = kzalloc(rd_size, GFP_KERNEL);
+	/* Each channel contributes at most one rule. */
+	rd = kzalloc(struct_size(rd, reg_rules, n_channels), GFP_KERNEL);
 	if (!rd) {
-		wiphy_err(wiphy,
-			  "%s failed to alloc sprdwl_ieee80211_regdomain!\n",
-			  __func__);
+		wiphy_err(wiphy, "failed to allocate firmware regulatory domain\n");
 		return;
 	}
 
-	/* Fill regulatory domain */
-	rd->n_reg_rules = n_rules;
 	memcpy(rd->alpha2, request->alpha2, ARRAY_SIZE(rd->alpha2));
 	for (band = 0; band < NUM_NL80211_BANDS; band++) {
+		const struct ieee80211_reg_rule *last_rule = NULL;
+
 		sband = wiphy->bands[band];
 		if (!sband)
 			continue;
 
-		last_start_freq = 0;
-		for (channel = i = 0; channel < sband->n_channels; channel++) {
-			chan = &sband->channels[channel];
+		for (channel = 0; channel < sband->n_channels; channel++) {
+			const struct ieee80211_channel *chan = &sband->channels[channel];
+			const struct ieee80211_reg_rule *reg_rule;
+			const struct ieee80211_freq_range *range;
+			struct sprdwl_reg_rule *rule;
 
 			if (chan->flags & IEEE80211_CHAN_DISABLED)
 				continue;
 
-			reg_rule =
-			    freq_reg_info(wiphy, MHZ_TO_KHZ(chan->center_freq));
-			if (IS_ERR(reg_rule))
+			reg_rule = freq_reg_info(wiphy, MHZ_TO_KHZ(chan->center_freq));
+			if (IS_ERR(reg_rule) || reg_rule == last_rule)
 				continue;
 
-			freq_range = &reg_rule->freq_range;
-			if (last_start_freq != freq_range->start_freq_khz &&
-			    i < n_rules) {
-				last_start_freq = freq_range->start_freq_khz;
-				memcpy(&rd->reg_rules[i], reg_rule,
-				       sizeof(struct ieee80211_reg_rule));
-				i++;
-				wiphy_dbg(wiphy,
-					  "   %d KHz - %d KHz @ %d KHz flags %#x\n",
-					  freq_range->start_freq_khz,
-					  freq_range->end_freq_khz,
-					  freq_range->max_bandwidth_khz,
-					  reg_rule->flags);
-			}
+			last_rule = reg_rule;
+			range = &reg_rule->freq_range;
+			rule = &rd->reg_rules[n_rules++];
+			rule->start_freq_khz = cpu_to_le32(range->start_freq_khz);
+			rule->end_freq_khz = cpu_to_le32(range->end_freq_khz);
+			rule->max_bandwidth_khz = cpu_to_le32(range->max_bandwidth_khz);
+			rule->max_antenna_gain = cpu_to_le32(reg_rule->power_rule.max_antenna_gain);
+			rule->max_eirp = cpu_to_le32(reg_rule->power_rule.max_eirp);
+			rule->flags = cpu_to_le32(reg_rule->flags);
+			rule->dfs_cac_ms = cpu_to_le32(reg_rule->dfs_cac_ms);
 		}
 	}
 
-	if (sprdwl_set_regdom(priv, (u8 *)rd, rd_size))
+	rd->n_reg_rules = cpu_to_le32(n_rules);
+	if (sprdwl_set_regdom(priv, (u8 *)rd, struct_size(rd, reg_rules, n_rules)))
 		wiphy_err(wiphy, "%s failed to set regdomain!\n", __func__);
 
 	kfree(rd);

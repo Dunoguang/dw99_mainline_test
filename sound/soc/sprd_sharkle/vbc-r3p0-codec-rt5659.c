@@ -364,15 +364,13 @@ static int vbc_r3p0_codec_rt5659_probe(struct platform_device *pdev)
 	return asoc_sprd_register_card(&pdev->dev, card);
 }
 
-static int vbc_r3p0_codec_rt5659_remove(struct platform_device *pdev)
+static void vbc_r3p0_codec_rt5659_remove(struct platform_device *pdev)
 {
 	struct rt5659_machine_priv *priv = &s5pv210_rt5659_priv;
 
 	if (gpio_is_valid(priv->card_data->gpio_hp_det))
 		snd_soc_jack_free_gpios(&priv->rt5659_hp_jack, 1,
 					&priv->rt5659_hp_jack_gpio);
-
-	return asoc_sprd_card_remove(pdev);
 }
 
 #ifdef CONFIG_OF
