@@ -420,7 +420,9 @@ static int sprd_hsphy_probe(struct platform_device *pdev)
 	}
 
 	/* The boot console shares the controller attached to this PHY. */
+	dev_info(dev, "VP19 USB: releasing inherited console\n");
 	musb_earlycon_release_phy(res->start);
+	dev_info(dev, "VP19 USB: inherited console released\n");
 	dev_dbg(dev, "configuring USB PHY supply\n");
 	ret = regulator_set_voltage(phy->vdd, phy->vdd_vol, phy->vdd_vol);
 	if (ret < 0) {
@@ -474,6 +476,7 @@ static int sprd_hsphy_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	dev_info(dev, "VP19 USB: native PHY registered\n");
 	ret = sysfs_create_groups(&dev->kobj, usb_hsphy_groups);
 	if (ret)
 		dev_err(dev, "failed to create usb hsphy attributes\n");

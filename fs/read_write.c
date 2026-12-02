@@ -6,6 +6,7 @@
  */
 
 #include <linux/slab.h>
+#include <linux/magic.h>
 #include <linux/stat.h>
 #include <linux/sched/xacct.h>
 #include <linux/fcntl.h>
@@ -702,6 +703,18 @@ static inline loff_t *file_ppos(struct file *file)
 	return file->f_mode & FMODE_STREAM ? NULL : &file->f_pos;
 }
 
+static void vp19_sel_trace_io(struct file *file, const char *op,
+			      unsigned int fd, ssize_t rc)
+{
+	const char *node;
+	if (task_tgid_nr(current) != 1 || file_inode(file)->i_sb->s_magic != SELINUX_MAGIC)
+		return;
+	node = file->f_path.dentry->d_name.name;
+	if (!strcmp(node, "access") || rc < 0)
+		pr_info_ratelimited("vp19-sel: io %s tid=%d fd=%u node=%s rc=%zd\n",
+				    op, task_pid_nr(current), fd, node, rc);
+}
+
 ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
 {
 	CLASS(fd_pos, f)(fd);
@@ -714,6 +727,7 @@ ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
 			ppos = &pos;
 		}
 		ret = vfs_read(fd_file(f), buf, count, ppos);
+		vp19_sel_trace_io(fd_file(f), "read", fd, ret);
 		if (ret >= 0 && ppos)
 			fd_file(f)->f_pos = pos;
 	}
@@ -747,6 +761,7 @@ ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
 			ppos = &pos;
 		}
 		ret = vfs_write(fd_file(f), buf, count, ppos);
+		vp19_sel_trace_io(fd_file(f), "write", fd, ret);
 		if (ret >= 0 && ppos)
 			fd_file(f)->f_pos = pos;
 	}

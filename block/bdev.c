@@ -12,6 +12,7 @@
 #include <linux/major.h>
 #include <linux/device_cgroup.h>
 #include <linux/blkdev.h>
+#include <linux/vp19_persistent_data.h>
 #include <linux/backing-dev.h>
 #include <linux/module.h>
 #include <linux/blkpg.h>
@@ -974,6 +975,19 @@ int bdev_open(struct block_device *bdev, blk_mode_t mode, void *holder,
 	bool unblock_events = true;
 	struct gendisk *disk = bdev->bd_disk;
 	int ret;
+
+	/* Run before the partition loses its identity in the disk driver's open. */
+	if ((mode & BLK_OPEN_WRITE) && test_bit(GD_VP19_USERDATA_MOUNT, &disk->state)) {
+		if (task_pid_nr(current) != 1 ||
+		    strcmp(current->comm, "vp19-data-init") ||
+		    !holder || !hops || bdev_partno(bdev) != 36 ||
+		    !bdev->bd_meta_info ||
+		    strcmp((const char *)bdev->bd_meta_info->volname, "userdata") ||
+		    get_capacity(disk) != 61071360 ||
+		    get_start_sect(bdev) != 7335936 ||
+		    bdev_nr_sectors(bdev) != 53735391)
+			return -EROFS;
+	}
 
 	if (holder) {
 		mode |= BLK_OPEN_EXCL;

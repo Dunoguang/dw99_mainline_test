@@ -46,6 +46,14 @@ config MMC_BLOCK
 	  mount the filesystem. Almost everyone wishing MMC support
 	  should say Y or M here.
 
+config VP19_PERSISTENT_DATA
+	bool "VP19 HyperOS persistent data protection"
+	depends on ARM64 && MMC_BLOCK
+	help
+	  Protect the VP19 eMMC from raw writes while allowing the HyperOS
+	  early init to mount the existing userdata partition. Enable this
+	  for the VP19 HyperOS ramdisk with persistent data support.
+
 config MMC_BLOCK_MINORS
 	int "Number of minors per block device"
 	depends on MMC_BLOCK

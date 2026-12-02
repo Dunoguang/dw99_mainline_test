@@ -1105,10 +1105,23 @@ static int musb_sprd_probe(struct platform_device *pdev)
 	struct device_node *node = pdev->dev.of_node;
 	struct musb_hdrc_platform_data pdata;
 	struct platform_device_info pinfo;
+	struct resource resources[2];
+	const struct resource *mem;
 	struct sprd_glue *glue;
 	struct musb *musb;
 	bool core_clock_enabled = true;
-	int ret;
+	int irq, ret;
+
+	mem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!mem)
+		return dev_err_probe(dev, -ENODEV, "missing MUSB registers\n");
+	irq = platform_get_irq_byname(pdev, "mc");
+	if (irq < 0)
+		return irq;
+
+	/* OF no longer puts IRQs in the parent's resource table. */
+	resources[0] = *mem;
+	resources[1] = (struct resource) DEFINE_RES_IRQ_NAMED(irq, "mc");
 
 	glue = devm_kzalloc(&pdev->dev, sizeof(*glue), GFP_KERNEL);
 	if (!glue)
@@ -1175,8 +1188,8 @@ static int musb_sprd_probe(struct platform_device *pdev)
 	pinfo.name = "musb-hdrc";
 	pinfo.id = PLATFORM_DEVID_AUTO;
 	pinfo.parent = &pdev->dev;
-	pinfo.res = pdev->resource;
-	pinfo.num_res = pdev->num_resources;
+	pinfo.res = resources;
+	pinfo.num_res = ARRAY_SIZE(resources);
 	pinfo.data = &pdata;
 	pinfo.size_data = sizeof(pdata);
 	pinfo.dma_mask = sprd_device_dma_mask;
@@ -1238,6 +1251,8 @@ static int musb_sprd_probe(struct platform_device *pdev)
 		}
 	}
 
+	dev_info(dev, "VP19 USB: %s registered with IRQ %d\n",
+		 dev_name(&glue->musb->dev), irq);
 	ret = sysfs_create_groups(&glue->dev->kobj, musb_sprd_groups);
 	if (ret)
 		dev_warn(glue->dev, "failed to create musb attributes\n");

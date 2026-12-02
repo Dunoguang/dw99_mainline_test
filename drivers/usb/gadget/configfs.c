@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/configfs.h>
+#include <linux/cradle_watchdog.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/device.h>
@@ -284,6 +285,25 @@ static int unregister_gadget(struct gadget_info *gi)
 	return 0;
 }
 
+static bool configfs_gadget_has_adb(struct gadget_info *gi)
+{
+	struct usb_configuration *c;
+	struct usb_function *f;
+	const char *name;
+
+	/* A successful bind has moved these functions to c->functions. */
+	list_for_each_entry(c, &gi->cdev.configs, list) {
+		list_for_each_entry(f, &c->functions, list) {
+			if (!f->fi)
+				continue;
+			name = config_item_name(&f->fi->group.cg_item);
+			if (name && !strcmp(name, "ffs.adb"))
+				return true;
+		}
+	}
+	return false;
+}
+
 static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 		const char *page, size_t len)
 {
@@ -318,6 +338,13 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 			gi->composite.gadget_driver.udc_name = NULL;
 			goto err;
 		}
+		/*
+		 * The device-side enable succeeded. Do not wait for a USB
+		 * host to select a configuration, or for an ADB connection.
+		 */
+		if (gi->composite.gadget_driver.is_bound &&
+		    configfs_gadget_has_adb(gi))
+			cradle_adb_gadget_enabled();
 	}
 	mutex_unlock(&gi->lock);
 	return len;

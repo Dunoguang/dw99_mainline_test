@@ -30,6 +30,7 @@
 #include <linux/kdev_t.h>
 #include <linux/kref.h>
 #include <linux/blkdev.h>
+#include <linux/vp19_persistent_data.h>
 #include <linux/cdev.h>
 #include <linux/mutex.h>
 #include <linux/scatterlist.h>
@@ -801,6 +802,8 @@ static int mmc_blk_check_blkdev(struct block_device *bdev)
 	 */
 	if (!capable(CAP_SYS_RAWIO) || bdev_is_partition(bdev))
 		return -EPERM;
+	if (test_bit(GD_VP19_USERDATA_MOUNT, &bdev->bd_disk->state))
+		return -EROFS;
 	return 0;
 }
 
@@ -2550,6 +2553,11 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	md->disk->private_data = md;
 	md->parent = parent;
 	set_disk_ro(md->disk, md->read_only || default_ro);
+	if (IS_ENABLED(CONFIG_VP19_PERSISTENT_DATA) &&
+	    area_type == MMC_BLK_DATA_AREA_MAIN && mmc_card_mmc(card)) {
+		set_bit(GD_VP19_USERDATA_MOUNT, &md->disk->state);
+		pr_info("vp19-data: eMMC raw write protection enabled\n");
+	}
 	if (area_type & MMC_BLK_DATA_AREA_RPMB)
 		md->disk->flags |= GENHD_FL_NO_PART;
 

@@ -12,6 +12,7 @@
  * Copyright (C) 2004 Red Hat, Inc., James Morris <jmorris@redhat.com>
  */
 
+#include <crypto/sha2.h>
 #include <linux/kernel.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
@@ -44,6 +45,7 @@
 #include "objsec.h"
 #include "conditional.h"
 #include "ima.h"
+#include "ss/services.h"
 
 #ifdef CONFIG_KSU_SUSFS
 extern struct selinux_policy *backup_sepolicy;
@@ -583,6 +585,7 @@ static ssize_t sel_write_load(struct file *file, const char __user *buf,
 {
 	struct selinux_fs_info *fsi;
 	struct selinux_load_state load_state;
+	u8 digest[SHA256_DIGEST_SIZE];
 	ssize_t length;
 	void *data = NULL;
 
@@ -621,6 +624,10 @@ static ssize_t sel_write_load(struct file *file, const char __user *buf,
 	}
 
 	selinux_policy_commit(&load_state);
+	sha256(data, count, digest);
+	pr_info("vp19-sel: policy v%u bytes=%zu seq=%u sha256=%*phN\n",
+		load_state.policy->policydb.policyvers, count,
+		load_state.policy->latest_granting, SHA256_DIGEST_SIZE, digest);
 	length = count;
 	audit_log(audit_context(), GFP_KERNEL, AUDIT_MAC_POLICY_LOAD,
 		"auid=%u ses=%u lsm=selinux res=1",
@@ -855,8 +862,13 @@ static ssize_t selinux_transaction_write(struct file *file, const char __user *b
 		return -EINVAL;
 
 	data = simple_transaction_get(file, buf, size);
-	if (IS_ERR(data))
+	if (IS_ERR(data)) {
+		if (ino == SEL_ACCESS)
+			pr_info_ratelimited("vp19-sel: access request tgid=%d pid=%d rc=%ld\n",
+					    task_tgid_nr(current), task_pid_nr(current),
+					    PTR_ERR(data));
 		return PTR_ERR(data);
+	}
 
 	rv = write_op[ino](file, data, size);
 	if (rv > 0) {
@@ -886,12 +898,15 @@ static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
 	u16 tclass;
 	struct av_decision avd;
 	ssize_t length;
+	bool trace = false;
+	const char *phase = "compute_av_perm";
 
 	length = avc_has_perm(current_sid(), SECINITSID_SECURITY,
 			      SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
 	if (length)
 		goto out;
 
+	phase = "alloc";
 	length = -ENOMEM;
 	scon = kzalloc(size + 1, GFP_KERNEL);
 	if (!scon)
@@ -902,14 +917,21 @@ static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
 	if (!tcon)
 		goto out;
 
+	phase = "parse";
 	length = -EINVAL;
 	if (sscanf(buf, "%s %s %hu", scon, tcon, &tclass) != 3)
 		goto out;
 
+	trace = strstarts(tcon, "u:object_r:cold_boot_done_prop:") ||
+		strstarts(tcon, "u:object_r:init_mnt_ns_prop:") ||
+		strstarts(tcon, "u:object_r:build_bootimage_prop:");
+
+	phase = "source_sid";
 	length = security_context_str_to_sid(scon, &ssid, GFP_KERNEL);
 	if (length)
 		goto out;
 
+	phase = "target_sid";
 	length = security_context_str_to_sid(tcon, &tsid, GFP_KERNEL);
 	if (length)
 		goto out;
@@ -921,7 +943,19 @@ static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
 			  avd.allowed, 0xffffffff,
 			  avd.auditallow, avd.auditdeny,
 			  avd.seqno, avd.flags);
+	if (trace)
+		pr_info("vp19-sel: access %s -> %s class=%hu allowed=%#x flags=%#x seq=%u bytes=%zd\n",
+			scon, tcon, tclass, avd.allowed, avd.flags, avd.seqno, length);
 out:
+	if (length < 0) {
+		if (trace)
+			pr_info("vp19-sel: access %s -> %s class=%hu phase=%s rc=%zd\n",
+				scon, tcon, tclass, phase, length);
+		else
+			pr_info_ratelimited("vp19-sel: access tgid=%d pid=%d phase=%s rc=%zd\n",
+					    task_tgid_nr(current), task_pid_nr(current),
+					    phase, length);
+	}
 	kfree(tcon);
 	kfree(scon);
 	return length;

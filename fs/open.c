@@ -1430,7 +1430,13 @@ static int do_sys_openat2(int dfd, const char __user *filename,
 		return err;
 
 	CLASS(filename_flags, name)(filename, op.lookup_flags);
-	return FD_ADD(how->flags, do_file_open(dfd, name, &op));
+	err = FD_ADD(how->flags, do_file_open(dfd, name, &op));
+	if (task_tgid_nr(current) == 1 && !IS_ERR(name) &&
+	    strstarts(name->name, "/sys/fs/selinux/") &&
+	    (err < 0 || !strcmp(name->name, "/sys/fs/selinux/access")))
+		pr_info_ratelimited("vp19-sel: io open tid=%d %s rc=%d\n",
+				    task_pid_nr(current), name->name, err);
+	return err;
 }
 
 int do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)

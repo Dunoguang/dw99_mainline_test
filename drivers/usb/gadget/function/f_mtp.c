@@ -123,9 +123,9 @@ static struct usb_interface_descriptor mtp_interface_desc = {
 	.bDescriptorType        = USB_DT_INTERFACE,
 	.bInterfaceNumber       = 0,
 	.bNumEndpoints          = 3,
-	.bInterfaceClass        = USB_CLASS_VENDOR_SPEC,
-	.bInterfaceSubClass     = USB_SUBCLASS_VENDOR_SPEC,
-	.bInterfaceProtocol     = 0,
+	.bInterfaceClass        = USB_CLASS_STILL_IMAGE,
+	.bInterfaceSubClass     = 1,
+	.bInterfaceProtocol     = 1,
 };
 
 static struct usb_interface_descriptor ptp_interface_desc = {
@@ -856,7 +856,7 @@ static void send_file_work(struct work_struct *data)
 					__cpu_to_le32(dev->xfer_transaction_id);
 		}
 
-		ret = vfs_read(filp, req->buf + hdr_size, xfer - hdr_size,
+		ret = kernel_read(filp, req->buf + hdr_size, xfer - hdr_size,
 								&offset);
 		if (ret < 0) {
 			r = ret;
@@ -942,9 +942,9 @@ static void receive_file_work(struct work_struct *data)
 
 		if (write_req) {
 			DBG(cdev, "rx %p %d\n", write_req, write_req->actual);
-			ret = vfs_write(filp, write_req->buf, write_req->actual,
+			ret = kernel_write(filp, write_req->buf, write_req->actual,
 				&offset);
-			DBG(cdev, "vfs_write %d\n", ret);
+			DBG(cdev, "kernel_write %d\n", ret);
 			if (ret != write_req->actual) {
 				r = -EIO;
 				dev->state = STATE_ERROR;
@@ -1095,10 +1095,7 @@ static long mtp_ioctl(struct file *fp, unsigned code, unsigned long value)
 			work = &dev->receive_file_work;
 		}
 
-		/* We do the file transfer on a work queue so it will run
-		 * in kernel context, which is necessary for vfs_read and
-		 * vfs_write to use our buffers in the kernel address space.
-		 */
+		/* Complete USB and file I/O in the transfer worker. */
 		queue_work(dev->wq, work);
 		/* wait for operation to complete */
 		flush_workqueue(dev->wq);

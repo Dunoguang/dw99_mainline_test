@@ -367,6 +367,20 @@ static void musb_default_read_fifo(struct musb_hw_ep *hw_ep, u16 len, u8 *dst)
 	dev_dbg(musb->controller, "%cX ep%d fifo %p count %d buf %p\n",
 			'R', hw_ep->epnum, fifo, len, dst);
 
+	if ((musb->ops->quirks & MUSB_DMA_SPRD) &&
+	    musb->port_mode == MUSB_PERIPHERAL && hw_ep->epnum) {
+		u16 words = len >> 2;
+		u16 tail = len & 3;
+		u32 word;
+
+		ioread32_rep(fifo, dst, words);
+		if (tail) {
+			word = __raw_readl(fifo);
+			memcpy(dst + words * sizeof(word), &word, tail);
+		}
+		return;
+	}
+
 	/* we can't assume unaligned writes work */
 	if (likely((0x01 & (unsigned long) dst) == 0)) {
 		u16	index = 0;
@@ -1418,12 +1432,20 @@ fifo_setup(struct musb *musb, struct musb_hw_ep  *hw_ep,
 		hw_ep->tx_double_buffered = !!(c_size & MUSB_FIFOSZ_DPB);
 		hw_ep->max_packet_sz_tx = maxpacket;
 		break;
-	case FIFO_RX:
-		musb_writeb(mbase, MUSB_RXFIFOSZ, c_size);
+	case FIFO_RX: {
+		u8 rx_size = c_size;
+
+		/* Test single-packet RX without moving the other FIFO regions. */
+		if ((musb->ops->quirks & MUSB_DMA_SPRD) &&
+		    musb->port_mode == MUSB_PERIPHERAL)
+			rx_size &= ~MUSB_FIFOSZ_DPB;
+
+		musb_writeb(mbase, MUSB_RXFIFOSZ, rx_size);
 		musb_writew(mbase, MUSB_RXFIFOADD, c_off);
-		hw_ep->rx_double_buffered = !!(c_size & MUSB_FIFOSZ_DPB);
+		hw_ep->rx_double_buffered = !!(rx_size & MUSB_FIFOSZ_DPB);
 		hw_ep->max_packet_sz_rx = maxpacket;
 		break;
+	}
 	case FIFO_RXTX:
 		musb_writeb(mbase, MUSB_TXFIFOSZ, c_size);
 		musb_writew(mbase, MUSB_TXFIFOADD, c_off);
@@ -1522,6 +1544,11 @@ done:
 		epn++;
 		musb->nr_endpoints = max(epn, musb->nr_endpoints);
 	}
+
+	if ((musb->ops->quirks & MUSB_DMA_SPRD) &&
+	    musb->port_mode == MUSB_PERIPHERAL)
+		dev_info(musb->controller,
+			 "VP19 USB: MUSB peripheral uses single-packet and word RX\n");
 
 	pr_debug("%s: %d/%d max ep, %d/%d memory\n",
 			musb_driver_name,
@@ -2818,6 +2845,8 @@ static int musb_suspend(struct device *dev)
 		;
 	musb->flush_irq_work = false;
 
+	musb_gadget_disable_rx_kicks(musb);
+
 	if (!(musb->ops->quirks & MUSB_PRESERVE_SESSION))
 		musb_writeb(musb->mregs, MUSB_DEVCTL, 0);
 
@@ -2877,6 +2906,7 @@ static int musb_resume(struct device *dev)
 	}
 
 	spin_lock_irqsave(&musb->lock, flags);
+	musb_gadget_enable_rx_kicks(musb);
 	error = musb_run_resume_work(musb);
 	if (error)
 		dev_err(musb->controller, "resume work failed with %i\n",
