@@ -6,6 +6,7 @@
 #include <linux/init.h>
 #include <linux/kstrtox.h>
 #include <linux/miscdevice.h>
+#include <linux/mutex.h>
 #include <linux/panic.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -14,6 +15,7 @@
 #define CRADLE_ADB_SECONDS 30U
 #define CRADLE_BOOT_SECONDS 240U
 #define CRADLE_MAX_BOOT_SECONDS 3600U
+#define CRADLE_PMIC_GRACE_SECONDS 5U
 
 enum cradle_phase {
 	CRADLE_UNARMED,
@@ -24,6 +26,7 @@ enum cradle_phase {
 };
 
 static DEFINE_RAW_SPINLOCK(cradle_lock);
+static DEFINE_MUTEX(cradle_heartbeat_lock);
 static struct hrtimer cradle_timer;
 static ktime_t cradle_deadline;
 static enum cradle_phase cradle_phase;
@@ -50,6 +53,45 @@ static ktime_t cradle_after(ktime_t now, unsigned int seconds)
 {
 	return ktime_add_ms(now, seconds * MSEC_PER_SEC);
 }
+
+#ifdef CONFIG_CRADLE_WATCHDOG_PMIC
+static bool cradle_pmic_ready;
+
+static int cradle_pmic_update(unsigned int seconds)
+{
+	int ret;
+
+	if (!cradle_pmic_ready)
+		return 0;
+	ret = sprd_pmic_cradle_watchdog_arm(seconds + CRADLE_PMIC_GRACE_SECONDS);
+	if (ret)
+		pr_err_ratelimited("cradle: failed to program PMIC watchdog: %d\n", ret);
+	return ret;
+}
+
+void cradle_pmic_watchdog_ready(void)
+{
+	s64 remaining;
+	ktime_t deadline;
+
+	guard(mutex)(&cradle_heartbeat_lock);
+	cradle_pmic_ready = true;
+	if (READ_ONCE(cradle_phase) == CRADLE_UNARMED)
+		return;
+
+	scoped_guard(raw_spinlock_irqsave, &cradle_lock)
+		deadline = cradle_deadline;
+	remaining = ktime_ms_delta(deadline, ktime_get());
+	if (!cradle_pmic_update(DIV_ROUND_UP_ULL(max_t(s64, remaining, 1),
+						 MSEC_PER_SEC)))
+		pr_info("cradle: SC2721 hardware watchdog armed for TWRP\n");
+}
+#else
+static int cradle_pmic_update(unsigned int seconds)
+{
+	return 0;
+}
+#endif
 
 static enum hrtimer_restart cradle_expire(struct hrtimer *timer)
 {
@@ -82,6 +124,7 @@ void cradle_adb_gadget_enabled(void)
 	ktime_t now, deadline;
 	bool first = false;
 
+	guard(mutex)(&cradle_heartbeat_lock);
 	raw_spin_lock_irqsave(&cradle_lock, flags);
 	now = ktime_get();
 	if (cradle_phase == CRADLE_STARTUP && ktime_before(now, cradle_deadline)) {
@@ -97,9 +140,11 @@ void cradle_adb_gadget_enabled(void)
 		first = true;
 	}
 	raw_spin_unlock_irqrestore(&cradle_lock, flags);
-	if (first)
+	if (first) {
+		cradle_pmic_update(CRADLE_ADB_SECONDS);
 		pr_info("cradle: ADB gadget enabled; heartbeat due in %u seconds\n",
 			CRADLE_ADB_SECONDS);
+	}
 }
 EXPORT_SYMBOL_GPL(cradle_adb_gadget_enabled);
 #endif
@@ -110,8 +155,10 @@ static ssize_t cradle_write(struct file *file, const char __user *buf,
 	char command[6];
 	unsigned long flags;
 	ktime_t now;
+	unsigned int seconds = 0;
 	ssize_t ret = count;
 	bool arm;
+	int pmic_ret;
 
 	if (count != 4 && count != sizeof(command))
 		return -EINVAL;
@@ -128,12 +175,14 @@ static ssize_t cradle_write(struct file *file, const char __user *buf,
 	if (!arm && memcmp(command, "pet\n", count))
 		return -EINVAL;
 
+	guard(mutex)(&cradle_heartbeat_lock);
 	raw_spin_lock_irqsave(&cradle_lock, flags);
 	now = ktime_get();
 	if (arm) {
 		if (cradle_phase == CRADLE_UNARMED) {
 			cradle_phase = CRADLE_MANUAL;
-			cradle_deadline = cradle_after(now, CRADLE_ADB_SECONDS);
+			seconds = CRADLE_ADB_SECONDS;
+			cradle_deadline = cradle_after(now, seconds);
 			hrtimer_start(&cradle_timer, cradle_deadline, HRTIMER_MODE_ABS_HARD);
 		} else {
 			ret = -EBUSY;
@@ -142,10 +191,18 @@ static ssize_t cradle_write(struct file *file, const char __user *buf,
 		ret = -EINVAL;
 	else if (cradle_phase == CRADLE_EXPIRED || !ktime_before(now, cradle_deadline))
 		ret = -ETIME;
-	else
-		cradle_deadline = cradle_after(now, cradle_phase == CRADLE_STARTUP ?
-					       cradle_boot_seconds : CRADLE_ADB_SECONDS);
+	else {
+		seconds = cradle_phase == CRADLE_STARTUP ?
+			  cradle_boot_seconds : CRADLE_ADB_SECONDS;
+		cradle_deadline = cradle_after(now, seconds);
+	}
 	raw_spin_unlock_irqrestore(&cradle_lock, flags);
+
+	if (seconds) {
+		pmic_ret = cradle_pmic_update(seconds);
+		if (pmic_ret)
+			return pmic_ret;
+	}
 	return ret;
 }
 
@@ -168,11 +225,13 @@ static int __init cradle_init(void)
 	if (IS_ENABLED(CONFIG_CRADLE_WATCHDOG_ADB)) {
 		unsigned long flags;
 
+		guard(mutex)(&cradle_heartbeat_lock);
 		raw_spin_lock_irqsave(&cradle_lock, flags);
 		cradle_phase = CRADLE_STARTUP;
 		cradle_deadline = cradle_after(ktime_get(), cradle_boot_seconds);
 		hrtimer_start(&cradle_timer, cradle_deadline, HRTIMER_MODE_ABS_HARD);
 		raw_spin_unlock_irqrestore(&cradle_lock, flags);
+		cradle_pmic_update(cradle_boot_seconds);
 		pr_info("cradle: startup heartbeat due in %u seconds before ADB\n",
 			cradle_boot_seconds);
 	}

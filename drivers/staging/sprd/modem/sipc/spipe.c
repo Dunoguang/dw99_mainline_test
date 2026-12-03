@@ -23,6 +23,7 @@
 
 #include "../include/sipc_priv.h"
 #include "../include/spipe.h"
+#include "sbuf.h"
 
 struct spipe_device {
 	struct spipe_init_data	*init;
@@ -83,8 +84,8 @@ static ssize_t spipe_read(struct file *filp,
 	if (filp->f_flags & O_NONBLOCK)
 		timeout = 0;
 
-	return sbuf_read(sbuf->dst, sbuf->channel, sbuf->bufid,
-			(void *)buf, count, timeout);
+	return sbuf_read_user(sbuf->dst, sbuf->channel, sbuf->bufid,
+			      buf, count, timeout);
 }
 
 static ssize_t spipe_write(struct file *filp,
@@ -96,8 +97,8 @@ static ssize_t spipe_write(struct file *filp,
 	if (filp->f_flags & O_NONBLOCK)
 		timeout = 0;
 
-	return sbuf_write(sbuf->dst, sbuf->channel, sbuf->bufid,
-			(void *)buf, count, timeout);
+	return sbuf_write_user(sbuf->dst, sbuf->channel, sbuf->bufid,
+			      buf, count, timeout);
 }
 
 static unsigned int spipe_poll(struct file *filp, poll_table *wait)

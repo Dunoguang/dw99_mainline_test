@@ -2913,7 +2913,7 @@ static int sprd_pcm_mmap(struct snd_soc_component *component,
 	     __func__, __LINE__, (size_t)runtime->dma_addr, runtime->dma_area,
 	     runtime->dma_bytes, vma->vm_start, vma->vm_end,
 	     vma->vm_end - vma->vm_start);
-	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 	ret = remap_pfn_range(vma, vma->vm_start,
 			      runtime->dma_addr >> PAGE_SHIFT,
 			      vma->vm_end - vma->vm_start, vma->vm_page_prot);
@@ -3378,8 +3378,7 @@ static void init_pm_dma(void)
 		pr_warn("Register pm notifier error!\n");
 }
 
-static void *sprd_snd_ram_vmap(const struct device *dev, phys_addr_t start,
-					   size_t size, unsigned int memtype)
+static void *sprd_snd_ram_vmap(phys_addr_t start, size_t size)
 {
 	struct page **pages;
 	phys_addr_t page_start = start - offset_in_page(start);
@@ -3388,10 +3387,8 @@ static void *sprd_snd_ram_vmap(const struct device *dev, phys_addr_t start,
 	unsigned int i;
 	void *vaddr;
 
-	if (memtype)
-		prot = pgprot_noncached(PAGE_KERNEL);
-	else
-		prot = pgprot_writecombine(PAGE_KERNEL);
+	/* ALSA accesses PCM buffers with ordinary CPU loads and stores. */
+	prot = pgprot_writecombine(PAGE_KERNEL);
 
 	pages = kmalloc_array(page_count, sizeof(struct page *), GFP_KERNEL);
 	if (!pages)
@@ -3484,9 +3481,8 @@ static int sprd_snd_platform_probe(struct snd_soc_component *platform)
 			if (!sprd_snd_ram_vmap_done) {
 				sprd_snd_ram_vmap_done = 1;
 				resddr_virt_addr_first = sprd_snd_ram_vmap(
-					platform->dev,
 					priv_data->resddr_phy_addr,
-					priv_data->resddr_size, 1);
+					priv_data->resddr_size);
 				if (!resddr_virt_addr_first) {
 					pr_err("resddr_virt_addr failed!\n");
 					return -ENOMEM;
@@ -3661,7 +3657,7 @@ static void sprd_soc_platform_remove(struct platform_device *pdev)
 
 static struct platform_driver sprd_pcm_driver = {
 	.driver = {
-		   .name = "sprd-pcm-audio",
+		   .name = "sprd-pcm-sharkl2",
 		   .owner = THIS_MODULE,
 		   .of_match_table = of_match_ptr(sprd_pcm_of_match),
 		   },

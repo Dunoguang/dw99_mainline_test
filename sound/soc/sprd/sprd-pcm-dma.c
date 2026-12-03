@@ -462,6 +462,10 @@ static int sprd_soc_platform_probe(struct platform_device *pdev)
 	struct device_node *np = pdev->dev.of_node;
 	int ret;
 
+	/* Platform name matching can also reach a DT node for the legacy PCM. */
+	if (np && !of_device_is_compatible(np, "sprd,pcm-platform"))
+		return -ENODEV;
+
 	ret = of_reserved_mem_device_init_by_idx(&pdev->dev, np, 0);
 	if (ret)
 		dev_warn(&pdev->dev,

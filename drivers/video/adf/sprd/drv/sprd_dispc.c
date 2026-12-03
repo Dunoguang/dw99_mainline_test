@@ -1228,6 +1228,27 @@ static int sprd_dispc_probe(struct platform_device *pdev)
 	struct sprd_dispc *dispc;
 	const char *str;
 	struct panel_info *panel;
+	struct device *intf;
+
+	/*
+	 * The downstream interface can publish the panel before DMA setup or
+	 * another dependency defers this probe. The driver core clears our
+	 * driver data on failure, so recover the panel from its interface.
+	 */
+	panel = platform_get_drvdata(pdev);
+	if (!panel) {
+		panel = sprd_panel_for_interface(&pdev->dev);
+		if (!panel) {
+			intf = dev_get_next(&pdev->dev);
+			if (intf) {
+				panel = sprd_panel_for_interface(intf);
+				put_device(intf);
+			}
+		}
+	}
+	if (!panel)
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+				     "waiting for the display panel\n");
 
 	dispc = kzalloc(sizeof(struct sprd_dispc), GFP_KERNEL);
 	if (!dispc)
@@ -1235,12 +1256,7 @@ static int sprd_dispc_probe(struct platform_device *pdev)
 
 	dispc->ctrl = &dispc_ctrl;
 
-	dispc->ctx.panel = platform_get_drvdata(pdev);
-	if (dispc->ctx.panel == NULL) {
-		pr_err("error: dispc->ctx.panel is null\n");
-		goto err;
-	}
-	panel = dispc->ctx.panel;
+	dispc->ctx.panel = panel;
 
 	if (!of_property_read_string(np, "sprd,ip", &str)) {
 		dispc->core = dispc_core_ops_attach(str);

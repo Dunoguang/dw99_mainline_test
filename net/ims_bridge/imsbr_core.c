@@ -467,7 +467,7 @@ void imsbr_process_msg(struct imsbr_sipc *sipc, struct sblock *blk,
 		return;
 	}
 
-	unalign_memcpy(msgbuff, blk->addr, blklen);
+	imsbr_copy_from_block(msgbuff, blk->addr, blklen, freeit);
 	msghdr = (struct imsbr_msghdr *)msgbuff;
 	msglen = blklen - sizeof(struct imsbr_msghdr);
 

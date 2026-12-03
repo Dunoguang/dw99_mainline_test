@@ -970,7 +970,7 @@ static int sprd_panel_probe(struct platform_device *pdev)
 
 #endif
 
-		panels[index] = pd;
+		smp_store_release(&panels[index], pd);
 
 		continue;
 
@@ -985,6 +985,20 @@ err:
 	pm_runtime_enable(&pdev->dev);
 
 	return 0;
+}
+
+struct panel_info *sprd_panel_for_interface(struct device *intf)
+{
+	int index;
+
+	for (index = 0; index < ARRAY_SIZE(panels); index++) {
+		struct panel_device *pd = smp_load_acquire(&panels[index]);
+
+		if (pd && pd->intf == intf)
+			return pd->panel;
+	}
+
+	return NULL;
 }
 
 /**

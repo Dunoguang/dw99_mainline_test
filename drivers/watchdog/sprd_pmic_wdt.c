@@ -17,6 +17,7 @@
 #endif
 #include <linux/bitops.h>
 #include <linux/cpumask.h>
+#include <linux/cradle_watchdog.h>
 #include <linux/delay.h>
 #include <linux/mfd/sprd/pmic_glb_reg.h>
 #include <linux/mfd/syscon/sprd-glb.h>
@@ -105,7 +106,8 @@ static int sprd_panic_notifier_call(struct notifier_block *nb,
 				    unsigned long action, void *data)
 {
 	WRITE_ONCE(sprd_panic_to_recovery, 1);
-	pr_emerg("sprd: kernel panic detected - will reboot into RECOVERY\n");
+	pr_emerg("sprd: kernel panic detected, requesting %s boot\n",
+		 IS_ENABLED(CONFIG_CRADLE_WATCHDOG_PMIC) ? "normal" : "recovery");
 	return NOTIFY_DONE;
 }
 
@@ -185,7 +187,8 @@ void set_sysdump_enable(int on)
 static u32 sprd_restart_mode(const char *cmd, bool panic)
 {
 	if (panic)
-		return HWRST_STATUS_RECOVERY;
+		return IS_ENABLED(CONFIG_CRADLE_WATCHDOG_PMIC) ?
+			HWRST_STATUS_NORMAL : HWRST_STATUS_RECOVERY;
 	if (!cmd)
 		return HWRST_STATUS_NORMAL;
 	if (!strncmp(cmd, "recovery", 8))
@@ -215,9 +218,9 @@ static u32 sprd_restart_mode(const char *cmd, bool panic)
 
 static bool sprd_restart_first;
 
-static int sprd_restart_handle(const char *cmd)
+static struct sprd_adi_restart_config sprd_pmic_watchdog_config(u32 mode,
+							       u32 count)
 {
-	bool panic = READ_ONCE(sprd_panic_to_recovery);
 	struct sprd_adi_restart_config config = {
 		.wdg_base = sprd_wdt_base,
 		.module_en_reg = ANA_AGEN,
@@ -225,17 +228,52 @@ static int sprd_restart_handle(const char *cmd)
 		.reset_status_reg = ANA_RST_STATUS,
 		.module_en_mask = AGEN_WDG_EN,
 		.rtc_clk_en_mask = AGEN_RTC_WDG_EN,
-		.mode_value = sprd_restart_mode(cmd, panic),
+		.mode_value = mode,
 		/* Bootloader decodes the low byte; preserve the sysdump bit. */
 		.mode_mask = 0xff,
-		.count = SPRD_RESTART_WDG_COUNT,
+		.count = count,
+		.write_latches = true,
+		.latch_lo_reg = 0xf08,
+		.latch_hi_reg = 0xf0c,
 	};
+
+	/* Clear any old normal-boot latch before setting another mode. */
+	if (mode == HWRST_STATUS_NORMAL) {
+		config.latch_lo_value = 0x55;
+		config.latch_hi_value = 0xffaa;
+	} else {
+		config.latch_lo_value = 0xa596;
+		config.latch_hi_value = 0x5a69;
+	}
+	return config;
+}
+
+#ifdef CONFIG_CRADLE_WATCHDOG_PMIC
+int sprd_pmic_cradle_watchdog_arm(unsigned int seconds)
+{
+	struct sprd_adi_restart_config config;
+
+	guard(mutex)(&reboot_device_lock);
+	if (!reboot_device || !sprd_restart_first)
+		return -ENODEV;
+
+	config = sprd_pmic_watchdog_config(HWRST_STATUS_NORMAL,
+					   seconds * WDG_CLK);
+	return sprd_adi_restart_atomic(reboot_device, &config);
+}
+#endif
+
+static int sprd_restart_handle(const char *cmd)
+{
+	bool panic = READ_ONCE(sprd_panic_to_recovery);
+	struct sprd_adi_restart_config config;
+	u32 mode = sprd_restart_mode(cmd, panic);
 	int ret;
 
 	if (!READ_ONCE(reboot_device))
 		return -ENODEV;
 
-	/* The BSL latches select normal boot; do not override other modes. */
+	config = sprd_pmic_watchdog_config(mode, SPRD_RESTART_WDG_COUNT);
 	if (cmd && !panic &&
 	    !strncmp(cmd, "dumpenable", 10)) {
 		config.mode_mask = 0x2ff;
@@ -246,17 +284,6 @@ static int sprd_restart_handle(const char *cmd)
 		config.mode_value = HWRST_STATUS_NORMAL;
 	}
 
-	config.write_latches = true;
-	config.latch_lo_reg = 0xf08;
-	config.latch_hi_reg = 0xf0c;
-	if ((config.mode_value & 0xff) == HWRST_STATUS_NORMAL) {
-		config.latch_lo_value = 0x55;
-		config.latch_hi_value = 0xffaa;
-	} else {
-		/* Clear any old normal-boot latch before setting another mode. */
-		config.latch_lo_value = 0xa596;
-		config.latch_hi_value = 0x5a69;
-	}
 
 	ret = sprd_adi_restart_atomic(reboot_device, &config);
 	if (ret)
@@ -394,6 +421,10 @@ static int sprd_reboot_probe(struct platform_device *pdev)
 	sprd_set_reboot_mode("dumpenable");
 	set_sysdump_enable(1);
 	sysdump_status = 1;
+#endif
+#ifdef CONFIG_CRADLE_WATCHDOG_PMIC
+	if (sprd_restart_first)
+		cradle_pmic_watchdog_ready();
 #endif
 	return 0;
 out_unlock:

@@ -252,6 +252,7 @@ extern struct panel_ops panel_ops_spi;
 
 void panel_power_ctrl(struct power_sequence *seq);
 
+struct panel_info *sprd_panel_for_interface(struct device *intf);
 int sprd_panel_get_resolution(uint16_t *width, uint16_t *height);
 
 #endif

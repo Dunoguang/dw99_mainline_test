@@ -85,7 +85,7 @@ static struct sk_buff *imsbr_allocskb(int size, gfp_t priority)
 	return skb;
 }
 
-static struct sk_buff *imsbr_pkt2skb(void *pkt, int pktlen)
+static struct sk_buff *imsbr_pkt2skb(const void *pkt, int pktlen, bool shared)
 {
 	struct sk_buff *skb;
 
@@ -93,7 +93,7 @@ static struct sk_buff *imsbr_pkt2skb(void *pkt, int pktlen)
 	if (!skb)
 		return NULL;
 
-	unalign_memcpy(skb->data, pkt, pktlen);
+	imsbr_copy_from_block(skb->data, pkt, pktlen, shared);
 	skb_put(skb, pktlen);
 
 	return skb;
@@ -329,7 +329,7 @@ static int imsbr_fragsz(void)
 static void imsbr_frag_send(struct sk_buff *skb)
 {
 	struct imsbr_packet _pkthdr;
-	struct imsbr_packet *pkt;
+	struct imsbr_packet __iomem *pkt;
 	struct sblock blk;
 	char *src;
 	int totlen = skb->len;
@@ -353,14 +353,14 @@ static void imsbr_frag_send(struct sk_buff *skb)
 		pr_debug("frag offset=%d len=%d reasm_tlen=%d\n",
 			 offset, len, skb->len);
 
-		pkt = blk.addr;
+		pkt = (struct imsbr_packet __iomem *)blk.addr;
 
 		INIT_IMSBR_PACKET(&_pkthdr, skb->len);
 		_pkthdr.frag_off = offset;
-		unalign_memcpy(pkt, &_pkthdr, sizeof(_pkthdr));
+		memcpy_toio(pkt, &_pkthdr, sizeof(_pkthdr));
 
 		src = skb->data + offset;
-		unalign_memcpy(pkt->packet, src, len);
+		memcpy_toio(pkt->packet, src, len);
 		imsbr_sblock_send(&imsbr_data, &blk, len);
 
 		totlen -= len;
@@ -390,16 +390,16 @@ void imsbr_packet_relay2cp(struct sk_buff *skb)
 
 	if (likely(len <= imsbr_fragsz())) {
 		struct imsbr_packet _pkthdr;
-		struct imsbr_packet *pkt;
+		struct imsbr_packet __iomem *pkt;
 
 		if (imsbr_sblock_get(&imsbr_data, &blk, len))
 			goto freeit;
 
-		pkt = blk.addr;
+		pkt = (struct imsbr_packet __iomem *)blk.addr;
 
 		INIT_IMSBR_PACKET(&_pkthdr, len);
-		unalign_memcpy(pkt, &_pkthdr, sizeof(_pkthdr));
-		unalign_memcpy(pkt->packet, skb->data, len);
+		memcpy_toio(pkt, &_pkthdr, sizeof(_pkthdr));
+		memcpy_toio(pkt->packet, skb->data, len);
 
 		imsbr_sblock_send(&imsbr_data, &blk, len);
 	} else {
@@ -411,7 +411,8 @@ freeit:
 }
 
 static struct sk_buff *
-imsbr_pkt_reasm(struct imsbr_packet *phdr, void *pktdata, int pktlen)
+imsbr_pkt_reasm(struct imsbr_packet *phdr, const void *pktdata, int pktlen,
+		bool shared)
 {
 	const int huge_pktlen = 8192;
 	int reasm_tlen = phdr->reasm_tlen;
@@ -446,7 +447,7 @@ imsbr_pkt_reasm(struct imsbr_packet *phdr, void *pktdata, int pktlen)
 	}
 
 	dst = imsbr_reasm_skb->data + phdr->frag_off;
-	unalign_memcpy(dst, pktdata, pktlen);
+	imsbr_copy_from_block(dst, pktdata, pktlen, shared);
 
 	if (phdr->frag_off + pktlen == reasm_tlen) {
 		struct sk_buff *skb = imsbr_reasm_skb;
@@ -510,7 +511,13 @@ void imsbr_process_packet(struct imsbr_sipc *sipc, struct sblock *blk,
 
 	IMSBR_STAT_INC(pkts_fromcp);
 
-	unalign_memcpy(&_pkthdr, blk->addr, sizeof(_pkthdr));
+	if (blk->length < sizeof(_pkthdr)) {
+		if (freeit)
+			imsbr_sblock_release(sipc, blk);
+		return;
+	}
+
+	imsbr_copy_from_block(&_pkthdr, blk->addr, sizeof(_pkthdr), freeit);
 
 	pktdata = (char *)blk->addr + sizeof(_pkthdr);
 	pktlen = blk->length - sizeof(_pkthdr);
@@ -523,9 +530,9 @@ void imsbr_process_packet(struct imsbr_sipc *sipc, struct sblock *blk,
 
 	/* No frags */
 	if (likely(_pkthdr.frag_off == 0 && _pkthdr.reasm_tlen == pktlen))
-		skb = imsbr_pkt2skb(pktdata, pktlen);
+		skb = imsbr_pkt2skb(pktdata, pktlen, freeit);
 	else
-		skb = imsbr_pkt_reasm(&_pkthdr, pktdata, pktlen);
+		skb = imsbr_pkt_reasm(&_pkthdr, pktdata, pktlen, freeit);
 
 	if (likely(freeit))
 		imsbr_sblock_release(sipc, blk);

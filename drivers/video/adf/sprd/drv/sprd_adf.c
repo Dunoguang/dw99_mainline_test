@@ -78,7 +78,8 @@ struct sprd_restruct_config *sprd_adf_restruct_post_config(struct adf_post
 	struct sprd_adf_post_custom_data *data;
 	struct adf_buffer *bufs;
 	struct sprd_adf_hwlayer *dst;
-	struct sprd_adf_hwlayer_custom_data *cust_src;
+	const struct sprd_adf_hwlayer_custom_data *cust_src;
+	size_t layer_size, header_size, legacy_layer_size;
 	size_t n_bufs;
 	size_t i, j;
 	size_t kzalloc_size;
@@ -90,17 +91,26 @@ struct sprd_restruct_config *sprd_adf_restruct_post_config(struct adf_post
 		goto error_out;
 	}
 
-	custom_data_size = (size_t) post->custom_data_size;
-	if (custom_data_size < FLIP_CUSTOM_DATA_MIN_SIZE) {
-		pr_warn("data size is ilegal data_size = %zd;\n",
-			       custom_data_size);
+	custom_data_size = post->custom_data_size;
+	data = post->custom_data;
+	bufs = post->bufs;
+	n_bufs = post->n_bufs;
+	header_size = offsetof(struct sprd_adf_post_custom_data, hwlayers);
+	legacy_layer_size = offsetof(struct sprd_adf_hwlayer_custom_data, y2r_coef);
+	layer_size = sizeof(*cust_src);
+
+	/* Early Spreadtrum gralloc versions stop before the y2r field. */
+	if (n_bufs && custom_data_size == size_add(header_size,
+						  size_mul(n_bufs, legacy_layer_size))) {
+		layer_size = legacy_layer_size;
+	} else if (custom_data_size < FLIP_CUSTOM_DATA_MIN_SIZE ||
+		   custom_data_size < struct_size(data, hwlayers, n_bufs)) {
+		pr_warn_ratelimited("invalid ADF post data size %zu for %zu buffers\n",
+				    custom_data_size, n_bufs);
 		goto error_out;
 	}
 
 	display_mode = SPRD_SINGLE_DISPC;
-	data = (struct sprd_adf_post_custom_data *)post->custom_data;
-	bufs = post->bufs;
-	n_bufs = post->n_bufs;
 
 	kzalloc_size =
 	    sizeof(struct sprd_restruct_config) +
@@ -119,7 +129,7 @@ struct sprd_restruct_config *sprd_adf_restruct_post_config(struct adf_post
 
 	for (i = 0; i < post->n_bufs; i++) {
 		dst = &config->hwlayers[i];
-		cust_src = &data->hwlayers[i];
+		cust_src = (const void *)data->hwlayers + i * layer_size;
 		dst->mapping = post->mappings[i];
 		dst->base = bufs[i];
 		dst->hwlayer_id = i;
@@ -144,7 +154,8 @@ struct sprd_restruct_config *sprd_adf_restruct_post_config(struct adf_post
 		dst->header_size_r = cust_src->header_size_r;
 		dst->header_size_y = cust_src->header_size_y;
 		dst->header_size_uv = cust_src->header_size_uv;
-		dst->y2r_coef = cust_src->y2r_coef;
+		if (layer_size == sizeof(*cust_src))
+			dst->y2r_coef = cust_src->y2r_coef;
 
 		if (display_mode == SPRD_DOUBLE_DISPC_MASTER_AND_SLAVE ||
 		    display_mode == SPRD_DOUBLE_DISPC_SAME_CONTENT) {
@@ -155,7 +166,7 @@ struct sprd_restruct_config *sprd_adf_restruct_post_config(struct adf_post
 		}
 
 		if (display_mode == SPRD_DOUBLE_DISPC_MASTER_AND_SLAVE) {
-			dst->dst_h = (data->hwlayers[i].dst_h >> 1);
+			dst->dst_h = cust_src->dst_h >> 1;
 			(dst + post->n_bufs)->dst_y =
 			    cust_src->dst_y + (cust_src->dst_h >> 1);
 			(dst + post->n_bufs)->dst_h = (cust_src->dst_h >> 1);

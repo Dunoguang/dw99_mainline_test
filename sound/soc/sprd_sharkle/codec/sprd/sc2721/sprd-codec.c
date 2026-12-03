@@ -4706,10 +4706,10 @@ static void sprd_codec_soc_remove(struct snd_soc_component *codec)
 {
 	struct sprd_codec_priv *sprd_codec = snd_soc_component_get_drvdata(codec);
 
-	if (sprd_codec->audio_ldo)
+	if (sprd_codec->audio_ldo) {
 		power_supply_unregister(sprd_codec->audio_ldo);
-
-	sprd_headset_power_deinit();
+		sprd_codec->audio_ldo = NULL;
+	}
 }
 
 static int sprd_codec_power_regulator_init(struct sprd_codec_priv *sprd_codec,

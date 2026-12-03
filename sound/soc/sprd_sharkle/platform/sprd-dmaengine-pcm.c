@@ -1783,7 +1783,7 @@ MODULE_DEVICE_TABLE(of, sprd_pcm_of_match);
 
 static struct platform_driver sprd_pcm_driver = {
 	.driver = {
-		   .name = "sprd-pcm-audio",
+		   .name = "sprd-pcm-sharkl2",
 		   .owner = THIS_MODULE,
 		   .of_match_table = of_match_ptr(sprd_pcm_of_match),
 		   },

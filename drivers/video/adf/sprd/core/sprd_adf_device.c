@@ -97,7 +97,6 @@ static struct sprd_restruct_config *sprd_adf_restruct_post_config(
 	struct sprd_adf_device *dev,
 	struct adf_post *post)
 {
-	size_t custom_data_size;
 	struct sprd_restruct_config *config = NULL;
 
 	if (!dev) {
@@ -112,13 +111,6 @@ static struct sprd_restruct_config *sprd_adf_restruct_post_config(
 
 	if (!post->custom_data) {
 		ADF_DEBUG_WARN("parameter custom_data is ilegal\n");
-		goto err_out;
-	}
-
-	custom_data_size = (size_t)post->custom_data_size;
-	if (custom_data_size < FLIP_CUSTOM_DATA_MIN_SIZE) {
-		ADF_DEBUG_WARN("data size is ilegal data_size = %zd;\n"
-				, custom_data_size);
 		goto err_out;
 	}
 

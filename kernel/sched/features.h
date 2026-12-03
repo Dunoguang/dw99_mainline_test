@@ -58,7 +58,11 @@ SCHED_FEAT(CACHE_HOT_BUDDY, true)
 SCHED_FEAT(DELAY_DEQUEUE, true)
 SCHED_FEAT(DELAY_ZERO, true)
 
+#ifdef CONFIG_VP19_NATIVE_USERDATA
+SCHED_FEAT(PARANOID_AVG, true)
+#else
 SCHED_FEAT(PARANOID_AVG, false)
+#endif
 
 /*
  * Allow wakeup-time preemption of the current task:

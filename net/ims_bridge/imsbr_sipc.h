@@ -1,6 +1,7 @@
 #ifndef _IMSBR_SIPC_H
 #define _IMSBR_SIPC_H
 
+#include <linux/io.h>
 #include <linux/completion.h>
 #include <linux/sipc.h>
 
@@ -32,6 +33,16 @@ extern struct imsbr_sipc imsbr_ctrl;
 int imsbr_notify_ltevideo_apsk(void);
 int imsbr_build_cmd(const char *cmd, struct sblock *blk,
 		    void *payload, int paylen);
+
+/* The modem blocks are mapped as Device memory. Test packets use RAM. */
+static inline void imsbr_copy_from_block(void *dst, const void *src, size_t len,
+					 bool shared)
+{
+	if (shared)
+		memcpy_fromio(dst, (const void __iomem *)src, len);
+	else
+		memcpy(dst, src, len);
+}
 
 int imsbr_sblock_receive(struct imsbr_sipc *sipc, struct sblock *blk);
 int imsbr_sblock_get(struct imsbr_sipc *sipc, struct sblock *blk, int size);

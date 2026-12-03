@@ -47,6 +47,14 @@ config CRADLE_WATCHDOG_ADB
 	  Start the watchdog during boot and switch to a 30-second
 	  deadline once the device enables its ADB USB gadget.
 
+config CRADLE_WATCHDOG_PMIC
+	bool "Back the VP19 cradle with the SC2721 watchdog"
+	depends on CRADLE_WATCHDOG_ADB && SPRD_PMIC_WATCHDOG
+	depends on !SPRD_WATCHDOG_SYS
+	help
+	  Keep the PMIC reset timer armed during HyperOS testing. The VP19
+	  test layout puts TWRP in boot and requires an empty misc command.
+
 config WATCHDOG_CORE
 	tristate "WatchDog Timer Driver Core"
 	help

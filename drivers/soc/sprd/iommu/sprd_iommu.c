@@ -346,6 +346,15 @@ static void sprd_iommu_set_list(struct sprd_iommu_dev *iommu_dev)
 	}
 }
 
+static const char *sprd_iommu_property(struct device_node *np)
+{
+	/* Legacy masters keep vendor IOVA handling outside the DMA API. */
+	if (of_property_present(np, "sprd,legacy-iommus"))
+		return "sprd,legacy-iommus";
+
+	return "iommus";
+}
+
 static bool sprd_iommu_is_dev_valid_master(struct device *dev)
 {
 	struct device_node *np = dev->of_node;
@@ -355,7 +364,7 @@ static bool sprd_iommu_is_dev_valid_master(struct device *dev)
 	 * An iommu master has an iommus property containing a list of phandles
 	 * to iommu nodes, each with an #iommu-cells property with value 0.
 	 */
-	ret = of_count_phandle_with_args(np, "iommus", "#iommu-cells");
+	ret = of_count_phandle_with_args(np, sprd_iommu_property(np), "#iommu-cells");
 	return (ret > 0);
 }
 
@@ -365,8 +374,8 @@ static struct sprd_iommu_dev *sprd_iommu_get_subnode(struct device *dev)
 	int ret;
 	struct of_phandle_args args;
 
-	ret = of_parse_phandle_with_args(np, "iommus", "#iommu-cells", 0,
-					 &args);
+	ret = of_parse_phandle_with_args(np, sprd_iommu_property(np),
+					"#iommu-cells", 0, &args);
 	if (ret) {
 		IOMMU_ERR("of_parse_phandle_with_args(%s) => %d\n",
 			np->full_name, ret);
@@ -700,8 +709,8 @@ int sprd_iommu_attach_device(struct device *dev)
 	 * An iommu master has an iommus property containing a list of phandles
 	 * to iommu nodes, each with an #iommu-cells property with value 0.
 	 */
-	ret = of_parse_phandle_with_args(np, "iommus", "#iommu-cells", 0,
-					 &args);
+	ret = of_parse_phandle_with_args(np, sprd_iommu_property(np),
+					"#iommu-cells", 0, &args);
 	if (!ret) {
 		ret = of_property_read_string(args.np, "status", &status);
 		if (!ret) {

@@ -54,6 +54,14 @@ config VP19_PERSISTENT_DATA
 	  early init to mount the existing userdata partition. Enable this
 	  for the VP19 HyperOS ramdisk with persistent data support.
 
+config VP19_NATIVE_USERDATA
+	bool "VP19 HyperOS native userdata test configuration"
+	depends on ARM64 && MMC_BLOCK && !VP19_PERSISTENT_DATA
+	help
+	  Select this for the VP19 HyperOS recovery that mounts physical
+	  userdata directly. It also enables checked EEVDF accounting while
+	  the VP19 scheduler issue is being diagnosed.
+
 config MMC_BLOCK_MINORS
 	int "Number of minors per block device"
 	depends on MMC_BLOCK

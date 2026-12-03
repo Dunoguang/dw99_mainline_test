@@ -624,7 +624,7 @@
 				clock-src = <0x16e36000 0x7a12000>;
 				clock-names = "clk_dispc_core_parent\0clk_dispc_dpi_parent\0clk_dispc_core\0clk_dispc_dpi\0clk_dispc_ahb_eb";
 				clocks = <&clk_twpll_384m &clk_twpll_128m &clk_dispc0 &clk_dispc0_dpi &clk_20e00000 0x01>;
-				iommus = <&iommu_20800160>;
+				sprd,legacy-iommus = <&iommu_20800160>;
 				status = "okay";
 				sprd,ip = "dpu-lite-r1p0";
 				sprd,soc = "sharkle";
@@ -4233,7 +4233,7 @@
 		status = "okay";
 		sprd-audio-card,name = "sprdphone";
 		sprd-audio-card,widgets = "Headphone\0inter HP PA\0Speaker\0inter Spk PA\0Speaker\0inter Ear PA";
-		sprd-audio-card,routing = "HPMIC\0HP Mic Jack\0MIC\0Mic Jack\0AUXMIC\0Aux Mic Jack\0inter HP PA\0HP PA\0inter Spk PA\0Spk PA\0inter Ear PA\0EAR\0DMIC\0DMic Jack\0DMIC1\0DMic1 Jack\0Aud input\0AD Clk\0Aud input1\0AD Clk\0Aud input\0Digital ADCL Switch\0Aud input\0Digital ADCR Switch\0Aud input1\0Digital ADC1L Switch\0Aud input1\0Digital ADC1R Switch";
+		sprd-audio-card,routing = "HPMIC\0HP Mic Jack\0MIC\0Mic Jack\0AUXMIC\0Aux Mic Jack\0inter HP PA\0HP PA\0inter Spk PA\0Spk PA\0inter Ear PA\0EAR\0DMIC\0DMic Jack\0DMIC1\0DMic1 Jack\0Aud input\0AD Clk\0Aud1 input\0AD Clk\0Aud input\0Digital ADCL Switch\0Aud input\0Digital ADCR Switch\0Aud1 input\0Digital ADC1L Switch\0Aud1 input\0Digital ADC1R Switch";
 		sprd-audio-card,headset = <0xb5>;
 		sprd-audio-card,fm-open-src = <0x01>;
 		sprd-audio-card,fm-hw-rate = <0x7d00>;

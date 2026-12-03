@@ -98,7 +98,8 @@ struct imsbr_sipc imsbr_ctrl __read_mostly = {
 int imsbr_build_cmd(const char *cmd, struct sblock *blk,
 		    void *payload, int paylen)
 {
-	struct imsbr_msghdr _msg;
+	struct imsbr_msghdr _msg = {};
+	void __iomem *addr;
 
 	if (paylen > IMSBR_MSG_MAXLEN) {
 		pr_err("paylen %d is too large, max is %d\n",
@@ -114,13 +115,10 @@ int imsbr_build_cmd(const char *cmd, struct sblock *blk,
 	_msg.imsbr_paylen = paylen;
 	strscpy(_msg.imsbr_cmd, cmd, IMSBR_CMD_MAXSZ);
 
-	unalign_memcpy(blk->addr, &_msg, sizeof(_msg));
-
-	if (payload) {
-		struct imsbr_msghdr *m = blk->addr;
-
-		unalign_memcpy(m->imsbr_payload, payload, paylen);
-	}
+	addr = (void __iomem *)blk->addr;
+	memcpy_toio(addr, &_msg, sizeof(_msg));
+	if (payload)
+		memcpy_toio(addr + sizeof(_msg), payload, paylen);
 
 	return 0;
 }

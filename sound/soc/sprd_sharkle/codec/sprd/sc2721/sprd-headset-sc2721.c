@@ -194,94 +194,40 @@ static enum snd_jack_types headset_jack_type_get(int index)
 	return jack_type_map[index];
 }
 
-static int sprd_headset_power_get(struct device *dev,
-				  struct regulator **regu, const char *id)
+static int sprd_headset_get_supply(struct device *dev,
+				   struct regulator **supply, const char *id)
 {
-	if (!*regu) {
-		*regu = regulator_get(dev, id);
-		if (IS_ERR(*regu)) {
-			pr_err("ERR:Failed to request %ld: %s\n",
-				PTR_ERR(*regu), id);
-			*regu = 0;
-			return PTR_ERR(*regu);
-		}
-	}
+	struct regulator *regulator = devm_regulator_get(dev, id);
 
+	if (IS_ERR(regulator))
+		return dev_err_probe(dev, PTR_ERR(regulator),
+				     "failed to get %s\n", id);
+
+	*supply = regulator;
 	return 0;
 }
 
-/* summer need to update from the sprd-audio */
-static int sprd_headset_power_init(struct sprd_headset *hdst)
+static int sprd_headset_get_supplies(struct sprd_headset *hdst)
 {
-	int ret = 0;
-	struct platform_device *pdev = hdst->pdev;
-	struct device *dev = NULL;
+	struct device *dev = &hdst->pdev->dev;
 	struct sprd_headset_power *power = &hdst->power;
+	int ret;
 
-	if (!pdev) {
-		pr_err("%s: codec is null!\n", __func__);
-		return -1;
-	}
-	dev = &pdev->dev;
-	ret = sprd_headset_power_get(dev, &power->head_mic, "HEADMICBIAS");
-	if (ret || (power->head_mic == NULL)) {
-		power->head_mic = 0;
+	ret = sprd_headset_get_supply(dev, &power->head_mic, "HEADMICBIAS");
+	if (ret)
 		return ret;
-	}
-	regulator_set_voltage(power->head_mic, 950000, 950000);
 
-	ret = sprd_headset_power_get(dev, &power->bg, "BG");
-	if (ret) {
-		power->bg = 0;
-		goto __err1;
-	}
-
-	ret = sprd_headset_power_get(dev, &power->bias, "BIAS");
-	if (ret) {
-		power->bias = 0;
-		goto __err2;
-	}
-
-	goto __ok;
-
-__err2:
-	regulator_put(power->bg);
-__err1:
-	regulator_put(power->head_mic);
-__ok:
-	return ret;
-}
-
-static int sprd_headset_power_regulator_init(struct sprd_headset *hdst)
-{
-	int ret = 0;
-	struct platform_device *pdev = hdst->pdev;
-	struct device *dev = NULL;
-	struct sprd_headset_power *power = &hdst->power;
-
-	if (!pdev) {
-		pr_err("%s: codec is null!\n", __func__);
-		return -1;
-	}
-	dev = &pdev->dev;
-	ret = sprd_headset_power_get(dev, &power->vb, "VB");
-	if (ret || (power->vb == NULL)) {
-		power->vb = 0;
+	ret = sprd_headset_get_supply(dev, &power->bg, "BG");
+	if (ret)
 		return ret;
-	}
-	return sprd_headset_power_init(hdst);
+
+	ret = sprd_headset_get_supply(dev, &power->bias, "BIAS");
+	if (ret)
+		return ret;
+
+	return sprd_headset_get_supply(dev, &power->vb, "VB");
 }
 
-/* summer need to update from the sprd-audio */
-void sprd_headset_power_deinit(void)
-{
-	struct sprd_headset_power *power = &sprd_hdst->power;
-
-	regulator_put(power->head_mic);
-	regulator_put(power->bg);
-	regulator_put(power->bias);
-}
-/* summer need to update from the sprd-audio */
 static int sprd_headset_audio_block_is_running(struct sprd_headset *hdst)
 {
 	struct sprd_headset_power *power = &hdst->power;
@@ -2029,11 +1975,9 @@ int sprd_headset_soc_probe(struct snd_soc_component *codec)
 
 	headset_detect_reg_init();
 
-	ret = sprd_headset_power_init(hdst);
-	if (ret) {
-		pr_err("sprd_headset_power_init failed\n");
-		return ret;
-	}
+	ret = regulator_set_voltage(hdst->power.head_mic, 950000, 950000);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to set headset detection voltage\n");
 
 	ret = snd_soc_card_jack_new(card, "Headset Jack",
 		SPRD_HEADSET_JACK_MASK, &hdst->hdst_jack);
@@ -2173,7 +2117,6 @@ int sprd_headset_soc_probe(struct snd_soc_component *codec)
 		}
 	}
 	headset_adc_cal_from_efuse();
-	sprd_headset_power_regulator_init(hdst);
 	if (hdst->debug_level >= 2)
 		queue_delayed_work(hdst->reg_dump_work_q,
 			&hdst->reg_dump_work, msecs_to_jiffies(500));
@@ -2449,15 +2392,24 @@ int sprd_headset_probe(struct platform_device *pdev)
 		return -1;
 	}
 
-	hdst = devm_kzalloc(dev, sizeof(*hdst), GFP_KERNEL);
-	if (!hdst)
+	/* The machine card can bind again while this headset device stays. */
+	if (sprd_hdst)
+		return sprd_hdst->pdev == pdev ? 0 : -EBUSY;
+
+	if (!devres_open_group(dev, NULL, GFP_KERNEL))
 		return -ENOMEM;
+
+	hdst = devm_kzalloc(dev, sizeof(*hdst), GFP_KERNEL);
+	if (!hdst) {
+		ret = -ENOMEM;
+		goto release;
+	}
 
 	hdst->pdev = pdev;
 	ret = sprd_headset_parse_dt(hdst);
 	if (ret < 0) {
 		pr_err("Failed to parse dt for headset.\n");
-		return ret;
+		goto release;
 	}
 	pdata = &hdst->pdata;
 
@@ -2467,7 +2419,7 @@ int sprd_headset_probe(struct platform_device *pdev)
 		if (ret < 0) {
 			pr_err("failed to request GPIO_%d(headset_switch)\n",
 				pdata->gpio_switch);
-			return ret;
+			goto release;
 		}
 	} else
 		pr_info("automatic EU/US type switch is unsupported\n");
@@ -2480,7 +2432,7 @@ int sprd_headset_probe(struct platform_device *pdev)
 		if (ret < 0) {
 			pr_err("failed to request GPIO_%d(%s)\n",
 				pdata->gpios[type], name);
-			return ret;
+			goto release;
 		}
 	}
 
@@ -2491,24 +2443,35 @@ int sprd_headset_probe(struct platform_device *pdev)
 		if (ret < 0) {
 			pr_err("failed to request GPIO_%d(headset_detect_mic)\n",
 				pdata->gpios[HDST_GPIO_DET_MIC]);
-			return ret;
+			goto release;
 		}
 	}
 	#endif
 
 	/* Get the adc channels of headset. */
-	hdst->adc_chan = iio_channel_get(dev, "headmic_in_little");
+	hdst->adc_chan = devm_iio_channel_get(dev, "headmic_in_little");
 	if (IS_ERR(hdst->adc_chan)) {
-		pr_err("failed to get headmic in adc channel!\n");
-		return PTR_ERR(hdst->adc_chan);
+		ret = dev_err_probe(dev, PTR_ERR(hdst->adc_chan),
+				    "failed to get headmic ADC channel\n");
+		goto release;
 	}
-	hdst->report = 0;
+
+	ret = sprd_headset_get_supplies(hdst);
+	if (ret)
+		goto release;
+
+	devres_remove_group(dev, NULL);
 	sprd_hdst = hdst;
 
 	pr_info("headset_detect_probe success\n");
 
 	return 0;
+
+release:
+	devres_release_group(dev, NULL);
+	return ret;
 }
+
 EXPORT_SYMBOL(sprd_headset_probe);
 
 static int headset_adc_get_ideal(u32 adc_mic, u32 coefficient)

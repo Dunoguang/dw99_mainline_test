@@ -104,4 +104,9 @@ struct sbuf_mgr {
 	struct task_struct	*thread;
 };
 
+int sbuf_read_user(u8 dst, u8 channel, u32 bufid, void __user *buf,
+		   u32 len, int timeout);
+int sbuf_write_user(u8 dst, u8 channel, u32 bufid, const void __user *buf,
+		    u32 len, int timeout);
+
 #endif

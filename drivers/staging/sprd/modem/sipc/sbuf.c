@@ -70,11 +70,6 @@ struct name_node {
 	u8 latest;
 };
 
-union sbuf_buf {
-	void *buf;
-	void __user *ubuf;
-};
-
 enum task_type {
 	TASK_RXWAIT = 0,
 	TASK_TXWAIT,
@@ -606,36 +601,37 @@ EXPORT_SYMBOL(sbuf_destroy);
  * and usercopy may issue unaligned I/O accesses even with an aligned start.
  * Use I/O copies for the ring and stage userspace transfers through RAM.
  */
-static int sbuf_copy_to_ring(void __iomem *dst, union sbuf_buf src, u32 len)
+static int sbuf_copy_to_ring(void __iomem *dst, const void *src,
+			    const void __user *usrc, u32 len)
 {
 	u8 bounce[256];
 
-	if ((uintptr_t)src.buf > TASK_SIZE) {
-		memcpy_toio(dst, src.buf, len);
+	if (src) {
+		memcpy_toio(dst, src, len);
 		return 0;
 	}
 
 	while (len) {
 		u32 chunk = min_t(u32, len, sizeof(bounce));
 
-		if (copy_from_user(bounce, src.ubuf, chunk))
+		if (copy_from_user(bounce, usrc, chunk))
 			return -EFAULT;
 		memcpy_toio(dst, bounce, chunk);
 		dst += chunk;
-		src.ubuf += chunk;
+		usrc += chunk;
 		len -= chunk;
 	}
 
 	return 0;
 }
 
-static int sbuf_copy_from_ring(union sbuf_buf dst, const void __iomem *src,
-			       u32 len)
+static int sbuf_copy_from_ring(void *dst, void __user *udst,
+			      const void __iomem *src, u32 len)
 {
 	u8 bounce[256];
 
-	if ((uintptr_t)dst.buf > TASK_SIZE) {
-		memcpy_fromio(dst.buf, src, len);
+	if (dst) {
+		memcpy_fromio(dst, src, len);
 		return 0;
 	}
 
@@ -643,9 +639,9 @@ static int sbuf_copy_from_ring(union sbuf_buf dst, const void __iomem *src,
 		u32 chunk = min_t(u32, len, sizeof(bounce));
 
 		memcpy_fromio(bounce, src, chunk);
-		if (copy_to_user(dst.ubuf, bounce, chunk))
+		if (copy_to_user(udst, bounce, chunk))
 			return -EFAULT;
-		dst.ubuf += chunk;
+		udst += chunk;
 		src += chunk;
 		len -= chunk;
 	}
@@ -653,8 +649,8 @@ static int sbuf_copy_from_ring(union sbuf_buf dst, const void __iomem *src,
 	return 0;
 }
 
-int sbuf_write(u8 dst, u8 channel, u32 bufid,
-	       void *buf, u32 len, int timeout)
+static int sbuf_write_buf(u8 dst, u8 channel, u32 bufid, const void *buf,
+			  const void __user *ubuf, u32 len, int timeout)
 {
 	struct sbuf_mgr *sbuf;
 	struct sbuf_ring *ring = NULL;
@@ -663,9 +659,9 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 	u32 left, capacity;
 	int rval;
 	u8 ch_index;
-	union sbuf_buf u_buf;
 
-	u_buf.buf = buf;
+	if (len && !buf && !ubuf)
+		return -EFAULT;
 	ch_index = sipc_channel2index(channel);
 	if (ch_index == INVALID_CHANEL_INDEX) {
 		pr_err("%s:channel %d invalid!\n", __func__, channel);
@@ -776,12 +772,10 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 		txsize = min(capacity - used, left);
 		first = min(txsize, capacity - offset);
 
-		ret = sbuf_copy_to_ring(ring->txbuf_virt + offset, u_buf, first);
-		if (!ret && first < txsize) {
-			union sbuf_buf rest = { .buf = u_buf.buf + first };
-
-			ret = sbuf_copy_to_ring(ring->txbuf_virt, rest, txsize - first);
-		}
+		ret = sbuf_copy_to_ring(ring->txbuf_virt + offset, buf, ubuf, first);
+		if (!ret && first < txsize)
+			ret = sbuf_copy_to_ring(ring->txbuf_virt, buf ? buf + first : NULL,
+					       ubuf ? ubuf + first : NULL, txsize - first);
 		if (ret) {
 			rval = ret;
 			break;
@@ -800,7 +794,10 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 		}
 
 		left -= txsize;
-		u_buf.buf += txsize;
+		if (buf)
+			buf += txsize;
+		else
+			ubuf += txsize;
 	}
 
 	sbuf_update_wakelock(ring->tx_wakelock_state,
@@ -818,10 +815,20 @@ int sbuf_write(u8 dst, u8 channel, u32 bufid,
 	else
 		return (len - left);
 }
+int sbuf_write(u8 dst, u8 channel, u32 bufid, void *buf, u32 len, int timeout)
+{
+	return sbuf_write_buf(dst, channel, bufid, buf, NULL, len, timeout);
+}
 EXPORT_SYMBOL(sbuf_write);
 
-int sbuf_read(u8 dst, u8 channel, u32 bufid,
-	      void *buf, u32 len, int timeout)
+int sbuf_write_user(u8 dst, u8 channel, u32 bufid, const void __user *buf,
+		  u32 len, int timeout)
+{
+	return sbuf_write_buf(dst, channel, bufid, NULL, buf, len, timeout);
+}
+
+static int sbuf_read_buf(u8 dst, u8 channel, u32 bufid, void *buf,
+			 void __user *ubuf, u32 len, int timeout)
 {
 	struct sbuf_mgr *sbuf;
 	struct sbuf_ring *ring = NULL;
@@ -830,9 +837,9 @@ int sbuf_read(u8 dst, u8 channel, u32 bufid,
 	u32 left, capacity;
 	int rval;
 	u8 ch_index;
-	union sbuf_buf u_buf;
 
-	u_buf.buf = buf;
+	if (len && !buf && !ubuf)
+		return -EFAULT;
 	ch_index = sipc_channel2index(channel);
 	if (ch_index == INVALID_CHANEL_INDEX) {
 		pr_err("%s:channel %d invalid!\n", __func__, channel);
@@ -939,12 +946,11 @@ int sbuf_read(u8 dst, u8 channel, u32 bufid,
 
 		/* Read the ring only after observing the peer's write pointer. */
 		dma_rmb();
-		ret = sbuf_copy_from_ring(u_buf, ring->rxbuf_virt + offset, first);
-		if (!ret && first < rxsize) {
-			union sbuf_buf rest = { .buf = u_buf.buf + first };
-
-			ret = sbuf_copy_from_ring(rest, ring->rxbuf_virt, rxsize - first);
-		}
+		ret = sbuf_copy_from_ring(buf, ubuf, ring->rxbuf_virt + offset, first);
+		if (!ret && first < rxsize)
+			ret = sbuf_copy_from_ring(buf ? buf + first : NULL,
+						 ubuf ? ubuf + first : NULL,
+						 ring->rxbuf_virt, rxsize - first);
 		if (ret) {
 			rval = ret;
 			break;
@@ -964,7 +970,10 @@ int sbuf_read(u8 dst, u8 channel, u32 bufid,
 		}
 
 		left -= rxsize;
-		u_buf.buf += rxsize;
+		if (buf)
+			buf += rxsize;
+		else
+			ubuf += rxsize;
 	}
 
 	sbuf_update_wakelock(ring->rx_wakelock_state,
@@ -982,7 +991,17 @@ int sbuf_read(u8 dst, u8 channel, u32 bufid,
 	else
 		return (len - left);
 }
+int sbuf_read(u8 dst, u8 channel, u32 bufid, void *buf, u32 len, int timeout)
+{
+	return sbuf_read_buf(dst, channel, bufid, buf, NULL, len, timeout);
+}
 EXPORT_SYMBOL(sbuf_read);
+
+int sbuf_read_user(u8 dst, u8 channel, u32 bufid, void __user *buf,
+		  u32 len, int timeout)
+{
+	return sbuf_read_buf(dst, channel, bufid, NULL, buf, len, timeout);
+}
 
 int sbuf_poll_wait(u8 dst, u8 channel, u32 bufid,
 		   struct file *filp, poll_table *wait)

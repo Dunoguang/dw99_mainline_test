@@ -6747,15 +6747,24 @@ pick_next_entity(struct rq *rq, bool protect)
 	struct cfs_rq *cfs_rq = &rq->cfs;
 	struct sched_entity *se;
 
-	se = pick_eevdf(cfs_rq, protect);
-	if (se->sched_delayed) {
+	while (cfs_rq->h_nr_queued) {
+		se = pick_eevdf(cfs_rq, protect);
+		if (unlikely(!se)) {
+			pr_warn_ratelimited("EEVDF: CPU %d has %u queued entities but no eligible entity\n",
+					    cpu_of(rq), cfs_rq->h_nr_queued);
+			se = __pick_first_entity(cfs_rq);
+			if (!se && cfs_rq->curr && cfs_rq->curr->on_rq)
+				se = cfs_rq->curr;
+			if (!se)
+				return NULL;
+		}
+		if (!se->sched_delayed)
+			return se;
+
+		/* Must not reference @se after __block_task(). */
 		__dequeue_task(rq, task_of(se), DEQUEUE_SLEEP | DEQUEUE_DELAYED);
-		/*
-		 * Must not reference @se again, see __block_task().
-		 */
-		return NULL;
 	}
-	return se;
+	return NULL;
 }
 
 static void put_prev_entity(struct cfs_rq *cfs_rq, struct sched_entity *prev)
@@ -10249,8 +10258,6 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
 pick:
 	if (cfs_rq->h_nr_queued) {
 		nse = pick_next_entity(rq, preempt_action != PREEMPT_WAKEUP_SHORT);
-		if (unlikely(!nse))
-			goto pick;
 
 		/* If @p has become the most eligible task, force preemption */
 		if (nse == pse)
@@ -10296,7 +10303,7 @@ again:
 
 	se = pick_next_entity(rq, true);
 	if (!se)
-		goto again;
+		goto idle;
 
 	p = task_of(se);
 	return p;
