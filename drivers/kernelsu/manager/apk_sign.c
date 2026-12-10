@@ -415,8 +415,7 @@ int get_pkg_from_apk_path(char *pkg, const char *path)
     if (pkg_len >= KSU_MAX_PACKAGE_NAME || pkg_len <= 0)
         return -1;
 
-    // Copying the package name
-    strscpy(pkg, second_last_slash + 1, pkg_len);
+    memcpy(pkg, second_last_slash + 1, pkg_len);
     pkg[pkg_len] = '\0';
 
     return 0;
