@@ -86,8 +86,20 @@ void cradle_pmic_watchdog_ready(void)
 						 MSEC_PER_SEC)))
 		pr_info("cradle: SC2721 hardware watchdog armed for TWRP\n");
 }
+
+static int cradle_pmic_disarm(void)
+{
+	if (!cradle_pmic_ready)
+		return 0;
+	return sprd_pmic_cradle_watchdog_disarm();
+}
 #else
 static int cradle_pmic_update(unsigned int seconds)
+{
+	return 0;
+}
+
+static int cradle_pmic_disarm(void)
 {
 	return 0;
 }
@@ -99,6 +111,10 @@ static enum hrtimer_restart cradle_expire(struct hrtimer *timer)
 	enum cradle_phase phase;
 
 	raw_spin_lock_irqsave(&cradle_lock, flags);
+	if (cradle_phase == CRADLE_UNARMED) {
+		raw_spin_unlock_irqrestore(&cradle_lock, flags);
+		return HRTIMER_NORESTART;
+	}
 	if (ktime_before(ktime_get(), cradle_deadline)) {
 		hrtimer_set_expires(timer, cradle_deadline);
 		raw_spin_unlock_irqrestore(&cradle_lock, flags);
@@ -121,29 +137,26 @@ static enum hrtimer_restart cradle_expire(struct hrtimer *timer)
 void cradle_adb_gadget_enabled(void)
 {
 	unsigned long flags;
-	ktime_t now, deadline;
-	bool first = false;
+	ktime_t now;
+	bool disarmed = false;
+	int ret;
 
 	guard(mutex)(&cradle_heartbeat_lock);
 	raw_spin_lock_irqsave(&cradle_lock, flags);
 	now = ktime_get();
 	if (cradle_phase == CRADLE_STARTUP && ktime_before(now, cradle_deadline)) {
-		deadline = cradle_after(now, CRADLE_ADB_SECONDS);
-		cradle_phase = CRADLE_ADB;
-		if (ktime_before(deadline, cradle_deadline)) {
-			cradle_deadline = deadline;
-			hrtimer_start(&cradle_timer, deadline, HRTIMER_MODE_ABS_HARD);
-		} else {
-			/* The existing timer observes the extended deadline. */
-			cradle_deadline = deadline;
-		}
-		first = true;
+		cradle_phase = CRADLE_UNARMED;
+		disarmed = true;
 	}
 	raw_spin_unlock_irqrestore(&cradle_lock, flags);
-	if (first) {
-		cradle_pmic_update(CRADLE_ADB_SECONDS);
-		pr_info("cradle: ADB gadget enabled; heartbeat due in %u seconds\n",
-			CRADLE_ADB_SECONDS);
+	if (disarmed) {
+		hrtimer_cancel(&cradle_timer);
+		ret = cradle_pmic_disarm();
+		if (ret)
+			pr_err("cradle: failed to disarm PMIC watchdog after ADB enable: %d\n",
+			       ret);
+		else
+			pr_info("cradle: ADB gadget enabled; cradle watchdog disabled\n");
 	}
 }
 EXPORT_SYMBOL_GPL(cradle_adb_gadget_enabled);

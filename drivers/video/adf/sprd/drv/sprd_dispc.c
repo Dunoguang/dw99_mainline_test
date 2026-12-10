@@ -478,6 +478,8 @@ void sprd_dispc_iommu_map(struct sprd_dispc *dispc,
 	struct sprd_iommu_map_data iommu_data = {};
 
 	for (i = 0; i < layer->n_planes; i++) {
+		if (layer->iova_space[i].iova_addr)
+			continue;
 		dmabuf = layer->base.dma_bufs[i];
 		{
 			iommu_data.iova_size = dmabuf->size;
@@ -527,9 +529,12 @@ void sprd_dispc_iommu_unmap(struct sprd_dispc *dispc,
 
 	pr_debug("iommu unmap\n");
 	for (i = 0; i < hwlayer->n_planes; i++) {
+		if (!hwlayer->iova_space[i].iova_addr)
+			continue;
 		dmabuf = hwlayer->base.dma_bufs[i];
 		sprd_iommu_free_kaddr(&dispc->dev,
 				      &hwlayer->iova_space[i]);
+		hwlayer->iova_space[i].iova_addr = 0;
 	}
 
 	up(&ctx->refresh_lock);
@@ -648,12 +653,12 @@ static int32_t sprd_dispc_flip(struct sprd_dispc *dispc,
 
 	down(&ctx->refresh_lock);
 
-	config_saved = config;
 	if (!ctx->is_inited) {
 		pr_err("dispc is not initialized!\n");
 		up(&ctx->refresh_lock);
 		return -1;
 	}
+	config_saved = config;
 
 	/*do iommu map when buffer is not reserved memory*/
 	for (i = 0; i < config->number_hwlayer; i++)

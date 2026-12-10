@@ -39,3 +39,12 @@ remain available for older host tools.
 When init advertises `FILE_CHUNK_65535`, the host can append `65535` to
 `PUT2` or `GET2` to use one verified payload of up to 65,535 bytes per
 window. Requests that omit the size use 768-byte blocks and a 12 KiB window.
+
+## HyperOS recovery with native userdata
+
+Build `sprd/dw99-hyperos-native.dtb` with `vp19-hyperos-native.config`.
+Pass the resulting DTB to `tools/mkbootimg.py --dtb` and the matching VP19
+HyperOS ramdisk to `--ramdisk`. The native DTB uses
+`rdinit=/vp19-data-init` to load the bundled Mali module before Android
+init starts SurfaceFlinger. The ramdisk provides `/vp19-data-init`,
+`/vp19-mali.ko`, and `/vp19-init-config.ext4`.

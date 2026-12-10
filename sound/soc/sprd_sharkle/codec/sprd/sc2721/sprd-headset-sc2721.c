@@ -19,17 +19,9 @@ static inline int gpio_set_debounce(unsigned gpio, unsigned debounce)
 static inline int of_get_gpio_flags(struct device_node *np, int index,
 				    unsigned long *flags)
 {
-	struct of_phandle_args args;
-	int ret;
-
-	ret = of_parse_phandle_with_args(np, "gpios", "#gpio-cells",
-					 index, &args);
-	if (ret)
-		return ret;
-
-	if (args.args_count > 0)
-		return args.args[0];
-	return -EINVAL;
+	if (flags)
+		*flags = 0;
+	return of_get_named_gpio(np, "gpios", index);
 }
 
 #include "sprd-asoc-common.h"

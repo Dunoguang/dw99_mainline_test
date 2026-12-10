@@ -13,6 +13,7 @@ static inline void cradle_adb_gadget_enabled(void) { }
 #ifdef CONFIG_CRADLE_WATCHDOG_PMIC
 void cradle_pmic_watchdog_ready(void);
 int sprd_pmic_cradle_watchdog_arm(unsigned int seconds);
+int sprd_pmic_cradle_watchdog_disarm(void);
 #endif
 
 #endif

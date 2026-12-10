@@ -272,6 +272,8 @@ struct sprdbat_auxadc_cal {
 	uint16_t cal_type;
 };
 
+struct thermal_zone_device;
+
 struct sprdbat_drivier_data {
 	struct sprd_battery_platform_data *pdata;
 	struct sprdbat_info bat_info;
@@ -324,6 +326,23 @@ struct sprdbat_drivier_data {
 	struct delayed_work sprdbat_charge_work;
 	struct notifier_block sprdbat_notifier;
 	struct usb_charger *usb_charger;
+	struct thermal_zone_device *board_tz;
+	struct thermal_zone_device *cpu_tz;
+	struct thermal_zone_device *gpu_tz;
+	struct notifier_block adf_nb;
+	struct work_struct screen_on_work;
+	unsigned long last_step_jiffies;
+	unsigned long last_tick_jiffies;
+	u32 adaptive_cur_ma;
+	u32 adaptive_vchg_cap_ma;
+	u32 adaptive_turbo_sec;
+	u32 adaptive_high_sec;
+	int adaptive_board_mc;
+	int adaptive_cpu_mc;
+	int adaptive_gpu_mc;
+	int adaptive_vchg_mv;
+	bool adaptive_thermal_latched;
+	bool adf_registered;
 };
 
 struct sprd_ext_ic_operations {

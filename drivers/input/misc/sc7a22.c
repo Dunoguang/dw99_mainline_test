@@ -428,7 +428,7 @@ static const struct file_operations sc7a22_misc_fops = {
 	.owner = THIS_MODULE,
 	.open = sc7a22_misc_open,
 	.unlocked_ioctl = sc7a22_misc_ioctl,
-	.llseek = no_llseek,
+	.llseek = noop_llseek,
 };
 
 static ssize_t gsensor_show(struct device *dev,
@@ -501,7 +501,7 @@ static void sc7a22_create_control_files(struct sc7a22_data *data)
 {
 	int ret;
 
-	data->control_class = class_create(THIS_MODULE, "xr-gsensor");
+	data->control_class = class_create("xr-gsensor");
 	if (IS_ERR(data->control_class)) {
 		dev_warn(&data->client->dev, "failed to create control class\n");
 		data->control_class = NULL;
@@ -553,8 +553,7 @@ static int sc7a22_input_init(struct sc7a22_data *data)
 	return ret;
 }
 
-static int sc7a22_probe(struct i2c_client *client,
-			const struct i2c_device_id *id)
+static int sc7a22_probe(struct i2c_client *client)
 {
 	struct sc7a22_data *data;
 	u32 layout = 0;
@@ -611,7 +610,7 @@ err_free:
 	return ret;
 }
 
-static int sc7a22_remove(struct i2c_client *client)
+static void sc7a22_remove(struct i2c_client *client)
 {
 	struct sc7a22_data *data = i2c_get_clientdata(client);
 
@@ -621,7 +620,6 @@ static int sc7a22_remove(struct i2c_client *client)
 	input_unregister_device(data->input);
 	i2c_set_clientdata(client, NULL);
 	kfree(data);
-	return 0;
 }
 
 static void sc7a22_shutdown(struct i2c_client *client)

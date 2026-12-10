@@ -38,7 +38,6 @@
 #include	<linux/i2c.h>
 
 #include	<linux/input.h>
-#include	<linux/input-polldev.h>
 #include	<linux/miscdevice.h>
 #include	<linux/uaccess.h>
 #include        <linux/slab.h>
@@ -1127,9 +1126,9 @@ static long qmax981_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 #endif
 
 	if (_IOC_DIR(cmd) & _IOC_READ)
-		err = !access_ok(VERIFY_WRITE, (void __user *)arg, _IOC_SIZE(cmd));
+		err = !access_ok((void __user *)arg, _IOC_SIZE(cmd));
 	else if (_IOC_DIR(cmd) & _IOC_WRITE)
-		err = !access_ok(VERIFY_READ, (void __user*)arg, _IOC_SIZE(cmd));
+		err = !access_ok((void __user *)arg, _IOC_SIZE(cmd));
 
 	if (err) {
 		LOG_ERR("%s: access isn't ok!\n", __func__);
@@ -1310,7 +1309,13 @@ static const struct file_operations qmax981_fops = {
 	.unlocked_ioctl = qmax981_ioctl,
 };
 
-static int qmax981_remove(struct i2c_client *client)
+static struct miscdevice qmax981_device = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = QMAX981_DEV_NAME,
+	.fops = &qmax981_fops,
+};
+
+static void qmax981_remove(struct i2c_client *client)
 {
 	struct qmax981_data *qmax981 = i2c_get_clientdata(client);
 
@@ -1320,11 +1325,10 @@ static int qmax981_remove(struct i2c_client *client)
 
 	qmax981_set_enable(&client->dev, 0);
 
+	misc_deregister(&qmax981_device);
 	sysfs_remove_group(&qmax981->input->dev.kobj, &qmax981_attribute_group);
 	qmax981_input_deinit(qmax981);
 	kfree(qmax981);
-
-	return 0;
 }
 
 #ifdef CONFIG_OF
@@ -1358,14 +1362,7 @@ fail:
 }
 #endif
 
-static struct miscdevice qmax981_device = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = QMAX981_DEV_NAME,
-	.fops = &qmax981_fops,
-};
-
-static int qmax981_i2c_probe(struct i2c_client *client,
-				       const struct i2c_device_id *id)
+static int qmax981_i2c_probe(struct i2c_client *client)
 {
 	struct qmax981_data *qmax981 = NULL;
 	struct QMAX981_acc_platform_data *pdata = client->dev.platform_data;
@@ -1431,11 +1428,15 @@ static int qmax981_i2c_probe(struct i2c_client *client,
 	g_qmax981_data = qmax981;
 
 
-	dev_info(&client->dev, "%s found\n", id->name);
+	dev_info(&client->dev, "%s found\n", QMAX981_DEV_NAME);
 
 	err = qmax981_read_chip_id(client, &buf);
 	if (err < 0) {
 		LOG_INFO("%s: qmax981 read id fail!\n", __func__);
+		i2c_set_clientdata(client, NULL);
+		qmax981_client = NULL;
+		g_qmax981_data = NULL;
+		kfree(qmax981);
 		return err;
 	}
 
@@ -1469,7 +1470,7 @@ static int qmax981_i2c_probe(struct i2c_client *client,
 		return err;
 	}
 
-	gsensor_class = class_create(THIS_MODULE, "xr-gsensor");//client->name
+	gsensor_class = class_create("xr-gsensor");//client->name
 	if (IS_ERR(gsensor_class))
 		LOG_INFO("Failed to create class(xr-gsensor)!\n");
 	gsensor_cmd_dev = device_create(gsensor_class, NULL, 0, NULL, "device");
@@ -1486,14 +1487,14 @@ exit_alloc_platform_data_failed:
 
 }
 
-static int qmax981_i2c_remove(struct i2c_client *client)
+static void qmax981_i2c_remove(struct i2c_client *client)
 {
 	struct qmax981_data *qmax981 = i2c_get_clientdata(client);
 
 #ifdef QST_FUNC_DEBUG
 	LOG_INFO("%s called\n", __func__);
 #endif
-	return qmax981_remove(qmax981->client);
+	qmax981_remove(qmax981->client);
 }
 
 static const struct i2c_device_id qmax981_id[] = {

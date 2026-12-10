@@ -36,6 +36,7 @@
 
 static struct adf_notifier_event evdata;
 static bool dpms_state = true;
+static struct adf_interface *primary_adf_intf;
 static bool skip_boot_logo = true;
 module_param(skip_boot_logo, bool, 0644);
 MODULE_PARM_DESC(skip_boot_logo, "Skip kernel ADF boot logo handoff");
@@ -500,6 +501,22 @@ int sprd_adf_interface_dpms_off(struct sprd_adf_interface *intf)
 	return 0;
 }
 
+int sprd_adf_set_blank(u8 state)
+{
+	struct adf_interface *intf = READ_ONCE(primary_adf_intf);
+	int ret;
+
+	if (!intf)
+		return -ENODEV;
+
+	if (adf_interface_dpms_state(intf) == state)
+		return 0;
+
+	ret = adf_interface_blank(intf, state);
+	return (ret == -EBUSY) ? 0 : ret;
+}
+EXPORT_SYMBOL_GPL(sprd_adf_set_blank);
+
 void sprd_adf_enable_vsync_irq(struct sprd_adf_interface *intf)
 {
 	struct sprd_dispc *dispc;
@@ -672,6 +689,13 @@ static int sprd_adf_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, adf_context);
 
+	/*
+	 * Bootloader leaves the display active; align ADF interface dpms_state
+	 * with hardware state so the first DPMS_OFF blank does not return -EBUSY.
+	 */
+	for (ret = 0; ret < adf_context->n_interfaces; ret++)
+		adf_context->interfaces[ret].base.dpms_state =
+			dpms_state ? DRM_MODE_DPMS_ON : DRM_MODE_DPMS_OFF;
 	interfaces = adf_context->interfaces;
 	pipe = (struct pipe *)interfaces->data;
 	dispc = pipe->sdev[0];
@@ -685,6 +709,7 @@ static int sprd_adf_probe(struct platform_device *pdev)
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_get_noresume(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
+	WRITE_ONCE(primary_adf_intf, &interfaces[0].base);
 
 	return 0;
 }

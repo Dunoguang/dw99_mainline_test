@@ -261,6 +261,29 @@ int sprd_pmic_cradle_watchdog_arm(unsigned int seconds)
 					   seconds * WDG_CLK);
 	return sprd_adi_restart_atomic(reboot_device, &config);
 }
+
+int sprd_pmic_cradle_watchdog_disarm(void)
+{
+	int ret;
+	int relock_ret;
+
+	guard(mutex)(&reboot_device_lock);
+	if (!reboot_device || !sprd_restart_first)
+		return -ENODEV;
+
+	ret = sprd_adi_raw_write(reboot_device, WDG_LOCK, WDG_UNLOCK_KEY);
+	if (ret < 0)
+		return ret;
+	ret = sprd_adi_clr(reboot_device, WDG_CTRL,
+			   WDG_CNT_EN_BIT | WDG_RST_EN_BIT | WDG_INT_EN_BIT);
+	sprd_adi_raw_write(reboot_device, WDG_INT_CLR,
+			   WDG_INT_CLEAR_BIT | WDG_RST_CLEAR_BIT);
+	relock_ret = sprd_adi_raw_write(reboot_device, WDG_LOCK,
+					(u16)~WDG_UNLOCK_KEY);
+	if (ret < 0)
+		return ret;
+	return relock_ret < 0 ? relock_ret : 0;
+}
 #endif
 
 static int sprd_restart_handle(const char *cmd)

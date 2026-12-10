@@ -108,5 +108,7 @@ obj-y += lsm6dsl/
 obj-y += mir3da/
 obj-y += st480/
 obj-y += bma253/
+obj-$(CONFIG_INPUT_QMA6981_I2C)		+= qma6981.o
+obj-$(CONFIG_SENSORS_SC7A22)		+= sc7a22.o
 obj-$(CONFIG_INPUT_KEYCHORD)		+= keychord.o
 obj-$(CONFIG_INPUT_GPIO)		+= gpio_event.o gpio_matrix.o gpio_input.o gpio_output.o gpio_axis.o

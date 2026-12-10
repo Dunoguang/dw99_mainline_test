@@ -37,6 +37,9 @@
 #include <linux/of_irq.h>
 #include <linux/usb.h>
 #include <linux/thermal.h>
+#ifdef CONFIG_ADF_SPRD
+#include <video/adf_notifier.h>
+#endif
 #include "sprd_charge_helper.h"
 #include <linux/usb/sprd_usb.h>
 
@@ -47,6 +50,20 @@
 #define CHGR_TEMP_BUFF_CNT	5
 #define VBAT_OVP_CNT_THRESHOLD	20
 #define VBAT_OVP_THRESHOLD	50
+#define SPRDBAT_ADAPTIVE_MAX_MA		1300U
+#define SPRDBAT_ADAPTIVE_MIN_MA		300U
+#define SPRDBAT_ADAPTIVE_TURBO_SEC_MAX	360U
+#define SPRDBAT_ADAPTIVE_HIGH_SEC_MAX	900U
+#define SPRDBAT_ADAPTIVE_MID_SEC_MAX	1200U
+#define SPRDBAT_ADAPTIVE_HOLD_JIFFIES	(30 * HZ)
+
+static bool adaptive_fast_chg = true;
+module_param(adaptive_fast_chg, bool, 0644);
+MODULE_PARM_DESC(adaptive_fast_chg,
+		 "Enable strict thermal/screen-gated adaptive fast charging");
+
+static atomic_t sprdbat_panel_on = ATOMIC_INIT(1);
+static atomic64_t sprdbat_panel_off_ts = ATOMIC_INIT(0);
 
 static int jeita_debug = 200;
 static int jeita_debug_enable;
@@ -207,10 +224,173 @@ static int sprdbat_get_status_from_tab(int size,
 	return jeita_status;
 }
 
+static void sprdbat_adaptive_reset(struct sprdbat_drivier_data *data)
+{
+	if (!data)
+		return;
+	data->adaptive_cur_ma = 0;
+	data->adaptive_vchg_cap_ma = SPRDBAT_ADAPTIVE_MAX_MA;
+	data->adaptive_turbo_sec = 0;
+	data->adaptive_high_sec = 0;
+	data->adaptive_board_mc = 0;
+	data->adaptive_cpu_mc = 0;
+	data->adaptive_gpu_mc = 0;
+	data->adaptive_vchg_mv = 0;
+	data->adaptive_thermal_latched = false;
+	data->last_step_jiffies = 0;
+	data->last_tick_jiffies = 0;
+}
+
+static int sprdbat_read_tz_temp(struct thermal_zone_device **tz,
+				const char *name, int *temp_mc)
+{
+	if (!*tz) {
+		struct thermal_zone_device *found =
+			thermal_zone_get_zone_by_name(name);
+		if (!IS_ERR(found))
+			*tz = found;
+	}
+	if (!*tz)
+		return -ENODEV;
+	return thermal_zone_get_temp(*tz, temp_mc);
+}
+
+static u32 sprdbat_adaptive_eval_ma(struct sprdbat_drivier_data *data)
+{
+	int board_mc = 0, cpu_mc = 0, gpu_mc = 0;
+	int vchg_mv;
+	u32 vbat_ocv, soc, cur, target;
+	bool panel_off;
+	s64 off_sec = 0;
+	unsigned long now = jiffies;
+
+	if (!data || !adaptive_fast_chg)
+		return data ? data->bat_info.chg_current_type : 0;
+
+	if (data->bat_info.adp_type != DCP_TYPE &&
+	    data->bat_info.adp_type != CDP_TYPE) {
+		data->adaptive_cur_ma = data->bat_info.chg_current_type;
+		return data->bat_info.chg_current_type;
+	}
+
+	if (sprdbat_read_tz_temp(&data->board_tz, "board-thmzone", &board_mc) ||
+	    sprdbat_read_tz_temp(&data->cpu_tz, "cpu-thmzone", &cpu_mc)) {
+		data->adaptive_cur_ma = 400;
+		return 400;
+	}
+	if (sprdbat_read_tz_temp(&data->gpu_tz, "gpu-thmzone", &gpu_mc))
+		gpu_mc = cpu_mc;
+
+	vchg_mv = sprdchg_read_vchg_vol();
+	vbat_ocv = data->bat_info.vbat_ocv;
+	soc = data->bat_info.soc;
+	panel_off = !atomic_read(&sprdbat_panel_on);
+	if (panel_off) {
+		s64 off_ts = atomic64_read(&sprdbat_panel_off_ts);
+
+		if (off_ts > 0)
+			off_sec = ktime_get_boottime_seconds() - off_ts;
+		else
+			off_sec = 0;
+	}
+
+	if (data->last_tick_jiffies) {
+		u32 dt = jiffies_to_msecs(now - data->last_tick_jiffies) / 1000U;
+
+		if (dt > 60U)
+			dt = 60U;
+		if (data->adaptive_cur_ma > 900U)
+			data->adaptive_turbo_sec += dt;
+		if (data->adaptive_cur_ma >= 700U)
+			data->adaptive_high_sec += dt;
+	}
+	data->last_tick_jiffies = now;
+	data->adaptive_board_mc = board_mc;
+	data->adaptive_cpu_mc = cpu_mc;
+	data->adaptive_gpu_mc = gpu_mc;
+	data->adaptive_vchg_mv = vchg_mv;
+
+	cur = data->adaptive_cur_ma ? data->adaptive_cur_ma : 400U;
+	if (!data->adaptive_vchg_cap_ma)
+		data->adaptive_vchg_cap_ma = SPRDBAT_ADAPTIVE_MAX_MA;
+
+	if (vchg_mv > 3000 && vchg_mv < 4650 && data->adaptive_vchg_cap_ma > 400U) {
+		u32 droop_cap = cur > 500U ? cur - 100U : 400U;
+
+		if (droop_cap < data->adaptive_vchg_cap_ma) {
+			data->adaptive_vchg_cap_ma = droop_cap;
+			SPRDBAT_DEBUG("adaptive vchg droop %dmV -> cap %umA\n",
+				      vchg_mv, droop_cap);
+		}
+	}
+
+	if (board_mc >= 42000 || cpu_mc >= 75000)
+		data->adaptive_thermal_latched = true;
+	else if (board_mc <= 30000 && cpu_mc <= 55000)
+		data->adaptive_thermal_latched = false;
+
+	if (board_mc > 47000 || cpu_mc >= 75000) {
+		target = 300U;
+	} else if (!panel_off) {
+		target = (!data->adaptive_thermal_latched &&
+			  board_mc <= 32000 && cpu_mc <= 55000) ? 500U : 400U;
+	} else if (data->adaptive_thermal_latched) {
+		target = (board_mc <= 43000) ? 500U : 400U;
+	} else if (board_mc <= (cur >= 1300U ? 26000 : 23000) &&
+		   cpu_mc <= (cur >= 1300U ? 50000 : 46000) &&
+		   gpu_mc <= 48000 && off_sec >= 30 &&
+		   vbat_ocv <= 4050 && soc <= 650 && vchg_mv >= 4650 &&
+		   data->adaptive_turbo_sec < SPRDBAT_ADAPTIVE_TURBO_SEC_MAX) {
+		target = 1300U;
+	} else if (board_mc <= (cur >= 900U ? 32000 : 29000) &&
+		   cpu_mc <= 56000 && gpu_mc <= 54000 &&
+		   vbat_ocv <= 4150 && soc <= 800 &&
+		   data->adaptive_high_sec < SPRDBAT_ADAPTIVE_HIGH_SEC_MAX) {
+		target = 900U;
+	} else if (board_mc <= (cur >= 700U ? 38000 : 35000) &&
+		   cpu_mc <= 65000 &&
+		   data->adaptive_high_sec < SPRDBAT_ADAPTIVE_MID_SEC_MAX) {
+		target = 700U;
+	} else if (board_mc <= 43000) {
+		target = 500U;
+	} else {
+		target = 400U;
+	}
+
+	if (target > data->adaptive_vchg_cap_ma)
+		target = data->adaptive_vchg_cap_ma;
+	target = clamp_t(u32, target, SPRDBAT_ADAPTIVE_MIN_MA,
+			 SPRDBAT_ADAPTIVE_MAX_MA);
+
+	if (data->adaptive_cur_ma == 0 || target < data->adaptive_cur_ma) {
+		data->adaptive_cur_ma = target;
+		data->last_step_jiffies = now;
+	} else if (target > data->adaptive_cur_ma &&
+		   time_after(now, data->last_step_jiffies +
+				   SPRDBAT_ADAPTIVE_HOLD_JIFFIES)) {
+		data->adaptive_cur_ma = target;
+		data->last_step_jiffies = now;
+	}
+
+	return data->adaptive_cur_ma;
+}
+
+static u32 sprdbat_effective_chg_cur_limit(void)
+{
+	if (!sprdbat_data)
+		return 0;
+	if (!adaptive_fast_chg ||
+	    (sprdbat_data->bat_info.adp_type != DCP_TYPE &&
+	     sprdbat_data->bat_info.adp_type != CDP_TYPE))
+		return sprdbat_data->bat_info.chg_current_type;
+	return sprdbat_adaptive_eval_ma(sprdbat_data);
+}
+
 static void sprdbat_current_adjust_by_status(uint32_t status)
 {
 	int cccv;
 	int target_cur;
+	uint32_t type_cur;
 	int jeita_tab_size = sprdbat_data->pdata->jeita_tab_size;
 
 	if (status > jeita_tab_size)
@@ -220,8 +400,9 @@ static void sprdbat_current_adjust_by_status(uint32_t status)
 		target_cur = sprdbat_data->pdata->jeita_tab[status].y;
 	else
 		target_cur = 0;
-	if (target_cur > sprdbat_data->bat_info.chg_current_type)
-		target_cur = sprdbat_data->bat_info.chg_current_type;
+	type_cur = sprdbat_effective_chg_cur_limit();
+	if (target_cur > type_cur)
+		target_cur = type_cur;
 	else
 		SPRDBAT_DEBUG("sprdbat_current_adjust_by_status\n");
 
@@ -333,6 +514,24 @@ static void sprdbat_temp_monitor(void)
 	} else {
 		sprdbat_data->temp_up_trigger_cnt = 0;
 		sprdbat_data->temp_down_trigger_cnt = 0;
+	}
+
+	if (sprdbat_data->bat_info.chg_stop_flags == SPRDBAT_CHG_END_NONE_BIT &&
+	    adaptive_fast_chg &&
+	    (sprdbat_data->bat_info.adp_type == DCP_TYPE ||
+	     sprdbat_data->bat_info.adp_type == CDP_TYPE)) {
+		u32 want = sprdbat_adaptive_eval_ma(sprdbat_data);
+		u32 hw_cur = (chg_cur > 0) ? (u32)chg_cur : 0U;
+
+		if (want > hw_cur + 25U || want + 25U < hw_cur) {
+			SPRDBAT_DEBUG("adaptive chg: %u -> %umA (bd=%d cpu=%d gpu=%d vchg=%d off=%d)\n",
+				      hw_cur, want, sprdbat_data->adaptive_board_mc,
+				      sprdbat_data->adaptive_cpu_mc,
+				      sprdbat_data->adaptive_gpu_mc,
+				      sprdbat_data->adaptive_vchg_mv,
+				      !atomic_read(&sprdbat_panel_on));
+			sprdbat_current_adjust_by_status(cur_temp_status);
+		}
 	}
 }
 
@@ -887,6 +1086,8 @@ static struct device_attribute sprd_caliberate[] = {
 	SPRDBAT_CALIBERATE_ATTR(temp_support),
 	SPRDBAT_CALIBERATE_ATTR(chg_end_cur),
 	SPRDBAT_CALIBERATE_ATTR_WO(request_start_charge),
+	SPRDBAT_CALIBERATE_ATTR(adaptive_fast_chg),
+	SPRDBAT_CALIBERATE_ATTR_RO(adaptive_chg_status),
 };
 
 static struct attribute *sprd_bat_attrs[] = {
@@ -909,6 +1110,8 @@ static struct attribute *sprd_bat_attrs[] = {
 	&sprd_caliberate[16].attr,
 	&sprd_caliberate[17].attr,
 	&sprd_caliberate[18].attr,
+	&sprd_caliberate[19].attr,
+	&sprd_caliberate[20].attr,
 	NULL
 };
 
@@ -937,6 +1140,8 @@ enum sprdbat_attribute {
 	TEMP_SUPPORT,
 	CHG_END_CUR,
 	REQUEST_START_CHARGE,
+	ADAPTIVE_FAST_CHG,
+	ADAPTIVE_CHG_STATUS,
 };
 
 static ssize_t sprdbat_store_caliberate(struct device *dev,
@@ -1060,6 +1265,15 @@ static ssize_t sprdbat_store_caliberate(struct device *dev,
 			sprdbat_data->stop_charge();
 		}
 		break;
+	case ADAPTIVE_FAST_CHG:
+		adaptive_fast_chg = !!set_value;
+		sprdbat_adaptive_reset(sprdbat_data);
+		if (sprdbat_data->bat_info.chg_stop_flags ==
+		    SPRDBAT_CHG_END_NONE_BIT &&
+		    sprdbat_data->bat_info.module_state !=
+		    POWER_SUPPLY_STATUS_DISCHARGING)
+			sprdbat_current_adjust_by_status(sprdbat_data->cur_temp_status);
+		break;
 
 	default:
 		count = -EINVAL;
@@ -1172,6 +1386,28 @@ static ssize_t sprdbat_show_caliberate(struct device *dev,
 	case CHG_END_CUR:
 		i += scnprintf(buf + i, PAGE_SIZE - i, "%d\n",
 			       sprdbat_data->pdata->chg_end_cur);
+		break;
+	case ADAPTIVE_FAST_CHG:
+		i += scnprintf(buf + i, PAGE_SIZE - i, "%d\n",
+			       adaptive_fast_chg ? 1 : 0);
+		break;
+	case ADAPTIVE_CHG_STATUS:
+		i += scnprintf(buf + i, PAGE_SIZE - i,
+			       "en=%d adp=%u target=%u hw=%d bd=%d cpu=%d gpu=%d vchg=%d ocv=%u soc=%u off=%d turbo=%u high=%u latch=%d cap=%u\n",
+			       adaptive_fast_chg ? 1 : 0,
+			       sprdbat_data->bat_info.adp_type,
+			       sprdbat_data->adaptive_cur_ma, chg_cur,
+			       sprdbat_data->adaptive_board_mc,
+			       sprdbat_data->adaptive_cpu_mc,
+			       sprdbat_data->adaptive_gpu_mc,
+			       sprdbat_data->adaptive_vchg_mv,
+			       sprdbat_data->bat_info.vbat_ocv,
+			       sprdbat_data->bat_info.soc,
+			       !atomic_read(&sprdbat_panel_on),
+			       sprdbat_data->adaptive_turbo_sec,
+			       sprdbat_data->adaptive_high_sec,
+			       sprdbat_data->adaptive_thermal_latched ? 1 : 0,
+			       sprdbat_data->adaptive_vchg_cap_ma);
 		break;
 	default:
 		i = -EINVAL;
@@ -1322,6 +1558,7 @@ static int sprdbat_start_charge(void)
 					cur_temp);
 	SPRDBAT_DEBUG("sprdbat_data->cur_temp_status=%d\n",
 		      sprdbat_data->cur_temp_status);
+	sprdbat_adaptive_reset(sprdbat_data);
 	sprdbat_data->last_temp_status = sprdbat_data->cur_temp_status;
 	sprdbat_current_adjust_by_status(sprdbat_data->cur_temp_status);
 	if (sprdbat_data->fchg_det) {
@@ -1662,6 +1899,7 @@ static int plugout_callback(void)
 	sprdbat_data->bat_info.ac_online = 0;
 	sprdbat_data->bat_info.usb_online = 0;
 	sprdbat_data->fchg_det = 0;
+	sprdbat_adaptive_reset(sprdbat_data);
 	mutex_unlock(&sprdbat_data->lock);
 
 	if (sprd_ext_ic_op->set_input_cur_limit) {
@@ -3028,6 +3266,49 @@ static struct sprd_battery_platform_data *sprdbat_parse_dt(struct
 
 }
 
+static void sprdbat_screen_on_works(struct work_struct *work)
+{
+	struct sprdbat_drivier_data *data =
+		container_of(work, struct sprdbat_drivier_data, screen_on_work);
+
+	mutex_lock(&data->lock);
+	if (data->bat_info.module_state != POWER_SUPPLY_STATUS_DISCHARGING &&
+	    data->bat_info.chg_stop_flags == SPRDBAT_CHG_END_NONE_BIT &&
+	    adaptive_fast_chg &&
+	    (data->bat_info.adp_type == DCP_TYPE ||
+	     data->bat_info.adp_type == CDP_TYPE)) {
+		sprdbat_current_adjust_by_status(data->cur_temp_status);
+	}
+	mutex_unlock(&data->lock);
+}
+
+#ifdef CONFIG_ADF_SPRD
+static int sprdbat_adf_callback(struct notifier_block *nb,
+				unsigned long event, void *ev)
+{
+	struct adf_notifier_event *evdata = ev;
+	struct sprdbat_drivier_data *data =
+		container_of(nb, struct sprdbat_drivier_data, adf_nb);
+	int blank;
+
+	if (event != ADF_EVENT_BLANK || !evdata || !evdata->data)
+		return NOTIFY_OK;
+
+	blank = *(int *)evdata->data;
+	if (blank == DRM_MODE_DPMS_OFF) {
+		if (atomic_xchg(&sprdbat_panel_on, 0) != 0)
+			atomic64_set(&sprdbat_panel_off_ts,
+				     ktime_get_boottime_seconds());
+	} else if (blank == DRM_MODE_DPMS_ON) {
+		atomic_set(&sprdbat_panel_on, 1);
+		if (data->monitor_wqueue)
+			queue_work(data->monitor_wqueue, &data->screen_on_work);
+	}
+
+	return NOTIFY_OK;
+}
+#endif
+
 static int sprdbat_probe(struct platform_device *pdev)
 {
 	int ret = -ENODEV;
@@ -3210,6 +3491,7 @@ static int sprdbat_probe(struct platform_device *pdev)
 			  sprdbat_battery_sleep_works);
 	INIT_WORK(&data->vbat_detect_irq_work, sprdbat_vbat_detect_irq_works);
 	INIT_WORK(&data->plug_work, sprdbat_plug_works);
+	sprdbat_adaptive_reset(data);
 	INIT_DELAYED_WORK(&sprdbat_data->sprdbat_charge_work,
 			  sprdbat_charge_works);
 	data->monitor_wqueue = create_freezable_workqueue("sprdbat_monitor");
@@ -3274,6 +3556,12 @@ static int sprdbat_probe(struct platform_device *pdev)
 	if (data->gpio_vbat_detect > 0)
 		enable_irq(sprdbat_data->irq_vbat_detect);
 
+	INIT_WORK(&data->screen_on_work, sprdbat_screen_on_works);
+#ifdef CONFIG_ADF_SPRD
+	data->adf_nb.notifier_call = sprdbat_adf_callback;
+	if (adf_register_client(&data->adf_nb) == 0)
+		data->adf_registered = true;
+#endif
 	queue_delayed_work(system_power_efficient_wq,
 			&data->battery_work, 15 * HZ);
 	SPRDBAT_DEBUG("sprdbat_probe----------end\n");
@@ -3323,6 +3611,13 @@ static void sprdbat_remove(struct platform_device *pdev)
 
 	sysfs_remove_group(&data->battery->dev.kobj,
 		&sprd_bat_group);
+#ifdef CONFIG_ADF_SPRD
+	if (data->adf_registered) {
+		adf_unregister_client(&data->adf_nb);
+		data->adf_registered = false;
+	}
+#endif
+	cancel_work_sync(&data->screen_on_work);
 	if (data->usb_charger)
 		usb_charger_unregister_notify(data->usb_charger, &data->chg_usb_nb);
 	cancel_delayed_work_sync(&data->battery_sleep_work);

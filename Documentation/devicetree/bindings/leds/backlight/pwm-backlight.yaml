@@ -15,6 +15,11 @@ allOf:
   - $ref: common.yaml#
 
 properties:
+  sprd,adf-blank:
+    type: boolean
+    description:
+      Route zero brightness to Spreadtrum ADF display-off and nonzero
+      brightness to display-on. Used by the DW99 HyperOS lights HAL.
   compatible:
     const: pwm-backlight
 

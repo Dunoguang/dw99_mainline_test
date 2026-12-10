@@ -361,10 +361,11 @@ sprd_audio_power_set_voltage(struct regulator_dev *rdev, int min_uV, int max_uV,
 	info->max_uV = max_uV;
 
 	vsel = audio_power_set_voltage(rdev, min_uV, max_uV);
-	if (vsel != -EDOM)
-		*selector = vsel;
+	if (vsel < 0)
+		return vsel;
 
-	return vsel;
+	*selector = vsel;
+	return 0;
 }
 
 static int sprd_audio_power_get_voltage(struct regulator_dev *rdev)

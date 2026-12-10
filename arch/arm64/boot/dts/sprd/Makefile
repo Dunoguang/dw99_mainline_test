@@ -5,3 +5,4 @@ dtb-$(CONFIG_ARCH_SPRD) += sc9836-openphone.dtb \
 			ums512-1h10.dtb		\
 			ums9620-2h10.dtb
 	dtb-$(CONFIG_ARCH_SPRD) += dw99.dtb
+dtb-$(CONFIG_VP19_NATIVE_USERDATA) += dw99-hyperos-native.dtb

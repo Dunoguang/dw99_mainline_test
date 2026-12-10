@@ -49,6 +49,31 @@ static struct panel_device *panels[SPRD_MAX_LCD_ID];
 static uint32_t lcd_id_from_uboot;
 static uint32_t pixel_clk_from_uboot;
 static struct sprd_oled_device *oled_bl;
+static DEFINE_MUTEX(oled_hw_lock);
+
+static int oled_apply_brightness(struct sprd_oled_device *oled, int brightness)
+{
+	struct panel_device *pd;
+	struct panel_ops *ops;
+	int level;
+
+	if (!oled || !oled->pd)
+		return -ENODEV;
+
+	pd = oled->pd;
+	ops = pd->ops;
+	level = clamp(brightness, 0, 255) * oled->max_level / 255;
+
+	mutex_lock(&oled_hw_lock);
+	if (ops->set_brightness && ops->set_brightness(pd, level)) {
+		mutex_unlock(&oled_hw_lock);
+		pr_err("lcd brightness setting failed.\n");
+		return -EIO;
+	}
+	mutex_unlock(&oled_hw_lock);
+
+	return 0;
+}
 
 static int __init lcd_id_get(char *str)
 {
@@ -124,7 +149,8 @@ static void panel_suspend(struct panel_device *pd)
 
 	panel_power_ctrl(&panel->pwr_off_seq);
 
-	regulator_disable(panel->supply);
+	if (!IS_ERR_OR_NULL(panel->supply))
+		regulator_disable(panel->supply);
 
 	pr_info("panel suspend OK\n");
 }
@@ -137,14 +163,20 @@ static void panel_resume(struct panel_device *pd)
 	if (panel == NULL)
 		return;
 
-	ret = regulator_enable(panel->supply);
-	if (ret < 0)
-		pr_err("enable lcd regulator failed\n");
+	if (!IS_ERR_OR_NULL(panel->supply)) {
+		ret = regulator_enable(panel->supply);
+		if (ret < 0)
+			pr_err("enable lcd regulator failed\n");
+	}
 
 	panel_power_ctrl(&panel->pwr_on_seq);
 
 	if (pd->ops && pd->ops->init)
 		pd->ops->init(pd);
+
+	if (panel->is_oled && oled_bl && oled_bl->bd &&
+	    oled_bl->bd->props.brightness > 0)
+		oled_apply_brightness(oled_bl, oled_bl->bd->props.brightness);
 
 	pr_info("panel resume OK\n");
 
@@ -201,8 +233,9 @@ static void esd_work_func(struct work_struct *work)
 		pr_err("====== esd recovery start ========\n");
 		disp_notifier_call_chain(DISP_EVENT_ESD_RECOVER, (void *)0);
 		disp_notifier_call_chain(DISP_EVENT_ESD_RECOVER, (void *)1);
-		if (panel->is_oled)
-			oled_bl->bd->ops->update_status(oled_bl->bd);
+		if (panel->is_oled && oled_bl && oled_bl->bd)
+			oled_apply_brightness(oled_bl,
+					      oled_bl->bd->props.brightness);
 		pr_err("======= esd recovery end =========\n");
 		count = 0;
 	} else {
@@ -946,8 +979,13 @@ static int sprd_panel_probe(struct platform_device *pdev)
 		}
 
 		panel->supply = devm_regulator_get(&pd->dev, "power");
-		if (IS_ERR(panel->supply))
+		if (IS_ERR(panel->supply)) {
 			pr_err("get lcd regulator failed\n");
+		} else {
+			ret = regulator_enable(panel->supply);
+			if (ret < 0)
+				pr_err("enable lcd regulator failed\n");
+		}
 
 		init_waitqueue_head(&panel->wq_te_esd);
 		INIT_DELAYED_WORK(&pd->esd_work, esd_work_func);

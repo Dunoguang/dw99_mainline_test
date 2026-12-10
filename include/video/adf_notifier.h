@@ -16,6 +16,8 @@ int adf_register_client(struct notifier_block *nb);
  */
 int adf_unregister_client(struct notifier_block *nb);
 
+int sprd_adf_set_blank(u8 state);
+
 struct adf_notifier_event {
 	void *info;
 	void *data;

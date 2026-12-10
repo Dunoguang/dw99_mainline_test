@@ -17,6 +17,7 @@
 #include <linux/pwm_backlight.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <video/adf_notifier.h>
 
 struct pwm_bl_data {
 	struct pwm_device	*pwm;
@@ -24,6 +25,7 @@ struct pwm_bl_data {
 	unsigned int		lth_brightness;
 	unsigned int		*levels;
 	bool			enabled;
+	bool			adf_blank;
 	struct regulator	*power_supply;
 	struct gpio_desc	*enable_gpio;
 	unsigned int		scale;
@@ -123,6 +125,15 @@ static int pwm_backlight_update_status(struct backlight_device *bl)
 
 	if (pb->notify_after)
 		pb->notify_after(pb->dev, brightness);
+
+	/* HyperOS lights HAL uses zero PWM brightness as its display-off signal. */
+	if (IS_REACHABLE(CONFIG_ADF_SPRD) && pb->adf_blank) {
+		int ret = sprd_adf_set_blank(brightness > 0 ? DRM_MODE_DPMS_ON :
+					     DRM_MODE_DPMS_OFF);
+
+		if (ret && ret != -ENODEV)
+			dev_warn_ratelimited(pb->dev, "ADF blank update failed: %d\n", ret);
+	}
 
 	return 0;
 }
@@ -473,6 +484,7 @@ static int pwm_backlight_probe(struct platform_device *pdev)
 	pb->notify_after = data->notify_after;
 	pb->exit = data->exit;
 	pb->dev = &pdev->dev;
+	pb->adf_blank = of_property_read_bool(pdev->dev.of_node, "sprd,adf-blank");
 	pb->enabled = false;
 	pb->post_pwm_on_delay = data->post_pwm_on_delay;
 	pb->pwm_off_delay = data->pwm_off_delay;

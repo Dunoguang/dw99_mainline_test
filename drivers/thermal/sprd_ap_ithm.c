@@ -608,7 +608,7 @@ static struct platform_driver sprd_ap_thermal_driver = {
 	.resume = sprd_ap_thm_resume,
 	.remove = sprd_ap_thm_remove,
 	.driver = {
-		   .name = "ap-thermal",
+		   .name = "ap-ithm",
 		   .of_match_table = of_match_ptr(ap_thermal_of_match),
 		   },
 };

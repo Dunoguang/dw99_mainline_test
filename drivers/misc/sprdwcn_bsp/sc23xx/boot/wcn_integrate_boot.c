@@ -11,7 +11,9 @@
  * GNU General Public License for more details.
  */
 #include <linux/blkdev.h>
+#include <linux/highmem.h>
 #include <linux/of.h>
+#include <linux/pagemap.h>
 #include "linux/gnss.h"
 
 #include "wcn_misc.h"
@@ -307,6 +309,35 @@ static struct file *wcn_open_partition(const char *name, char *path, size_t size
 	return file;
 }
 
+static int wcn_read_bdev_img(struct file *file, char *data, unsigned int len)
+{
+	struct block_device *bdev = file_bdev(file);
+	loff_t off = 0;
+
+	if ((loff_t)len > bdev_nr_bytes(bdev))
+		return -EINVAL;
+
+	/* Read through bd_mapping so SELinux does not reject the unlabeled bdev inode. */
+	while (off < len) {
+		pgoff_t index = off >> PAGE_SHIFT;
+		struct folio *folio = read_mapping_folio(bdev->bd_mapping,
+							 index, NULL);
+		size_t foff;
+		size_t chunk;
+
+		if (IS_ERR(folio))
+			return PTR_ERR(folio);
+
+		foff = offset_in_folio(folio, off);
+		chunk = min_t(size_t, len - off, folio_size(folio) - foff);
+		memcpy_from_folio(data + off, folio, foff, chunk);
+		folio_put(folio);
+		off += chunk;
+	}
+
+	return 0;
+}
+
 static int wcn_load_firmware_img(struct wcn_device *wcn_dev, char *path,
 				 const char *partition, unsigned int len)
 {
@@ -342,19 +373,28 @@ static int wcn_load_firmware_img(struct wcn_device *wcn_dev, char *path,
 		goto out_file;
 	}
 
-	timeout = jiffies + msecs_to_jiffies(4000);
-	while (off < len) {
-		read_len = kernel_read(file, data + off, len - off, &off);
-		if (read_len > 0)
-			continue;
-
-		if (!read_len || time_after_eq(jiffies, timeout)) {
-			ret = read_len ?: -EIO;
-			WCN_ERR("read image %s: %d at %lld of %u bytes\n",
-				path, ret, off, len);
+	if (S_ISBLK(file_inode(file)->i_mode)) {
+		ret = wcn_read_bdev_img(file, data, len);
+		if (ret) {
+			WCN_ERR("read image %s: %d of %u bytes\n",
+				path, ret, len);
 			goto out_data;
 		}
-		msleep(200);
+	} else {
+		timeout = jiffies + msecs_to_jiffies(4000);
+		while (off < len) {
+			read_len = kernel_read(file, data + off, len - off, &off);
+			if (read_len > 0)
+				continue;
+
+			if (!read_len || time_after_eq(jiffies, timeout)) {
+				ret = read_len ?: -EIO;
+				WCN_ERR("read image %s: %d at %lld of %u bytes\n",
+					path, ret, off, len);
+				goto out_data;
+			}
+			msleep(200);
+		}
 	}
 
 	if (wcn_dev_is_gnss(wcn_dev) && gnss_ops && gnss_ops->file_judge) {
