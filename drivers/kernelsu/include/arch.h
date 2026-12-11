@@ -7,6 +7,7 @@
 #if defined(__aarch64__)
 
 #define __PT_PARM1_REG regs[0]
+#define __PT_SYSCALL_PARM1_REG orig_x0
 #define __PT_PARM2_REG regs[1]
 #define __PT_PARM3_REG regs[2]
 #define __PT_SYSCALL_PARM4_REG regs[3]
@@ -121,10 +122,14 @@
 /* AArch32 values occupy the low 32 bits of the saved arm64 register slots. */
 #define __PT_REGS_READ(x, native, compat)                                                                              \
     (is_compat_task() ? (unsigned long)(u32)(__PT_REGS_CAST(x)->compat) : (__PT_REGS_CAST(x)->native))
+/* Native syscall wrappers read orig_x0; the AArch32 wrappers read regs[0]. */
+#define PT_REGS_SYSCALL_PARM1_SLOT(x) \
+    (*(is_compat_task() ? &(x)->regs[0] : &PT_REGS_NATIVE_SYSCALL_PARM1(x)))
 #define PT_REGS_ORIG_SYSCALL(x)                                                                                        \
     (*(is_compat_task() ? &__PT_REGS_CAST(x)->regs[7] : &__PT_REGS_CAST(x)->__PT_ORIG_SYSCALL_REG))
 #else
 #define __PT_REGS_READ(x, native, compat) (__PT_REGS_CAST(x)->native)
+#define PT_REGS_SYSCALL_PARM1_SLOT(x) PT_REGS_NATIVE_SYSCALL_PARM1(x)
 #define PT_REGS_ORIG_SYSCALL(x) (__PT_REGS_CAST(x)->__PT_ORIG_SYSCALL_REG)
 #endif
 
